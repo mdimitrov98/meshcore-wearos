@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MeshCore Watch</string>
+    <string name="comp_unread_label">Mesh Unread</string>
+    <string name="comp_device_batt_label">MeshCore Battery</string>
+    <string name="comp_repeater_batt_label">Repeater Battery</string>
+    <string name="tile_label">MeshCore Status</string>
+    <string name="tile_description">Radio battery, unread count, repeater battery, and quick actions</string>
+</resources>
