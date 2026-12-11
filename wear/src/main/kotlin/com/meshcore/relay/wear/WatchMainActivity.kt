@@ -11,6 +11,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,20 +23,24 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.BluetoothConnected
 import androidx.compose.material.icons.rounded.BluetoothDisabled
 import androidx.compose.material.icons.rounded.CellTower
 import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsOff
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarOutline
@@ -51,17 +56,22 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.wear.compose.foundation.lazy.TransformingLazyColumn
 import androidx.wear.compose.foundation.lazy.items
 import androidx.wear.compose.foundation.lazy.rememberTransformingLazyColumnState
+import androidx.wear.compose.material3.AlertDialog
+import androidx.wear.compose.material3.AlertDialogDefaults
 import androidx.wear.compose.material3.AppScaffold
 import androidx.wear.compose.material3.Button
 import androidx.wear.compose.material3.ButtonDefaults
@@ -69,14 +79,24 @@ import androidx.wear.compose.material3.Card
 import androidx.wear.compose.material3.CardDefaults
 import androidx.wear.compose.material3.ColorScheme
 import androidx.wear.compose.material3.CompactButton
+import androidx.wear.compose.material3.EdgeButton
+import androidx.wear.compose.material3.EdgeButtonSize
+import androidx.wear.compose.material3.FilledIconButton
 import androidx.wear.compose.material3.FilledTonalButton
+import androidx.wear.compose.material3.FilledTonalIconButton
 import androidx.wear.compose.material3.Icon
+import androidx.wear.compose.material3.IconButtonDefaults
+import androidx.wear.compose.material3.ListHeader
+import androidx.wear.compose.material3.ListSubHeader
 import androidx.wear.compose.material3.MaterialTheme
 import androidx.wear.compose.material3.OutlinedButton
 import androidx.wear.compose.material3.ScreenScaffold
+import androidx.wear.compose.material3.SurfaceTransformation
 import androidx.wear.compose.material3.SwitchButton
 import androidx.wear.compose.material3.Text
 import androidx.wear.compose.material3.TimeText
+import androidx.wear.compose.material3.lazy.rememberTransformationSpec
+import androidx.wear.compose.material3.lazy.transformedHeight
 import androidx.wear.compose.navigation.SwipeDismissableNavHost
 import androidx.wear.compose.navigation.composable
 import androidx.wear.compose.navigation.rememberSwipeDismissableNavController
@@ -89,28 +109,33 @@ import com.meshcore.relay.model.RepeaterState
 import kotlinx.coroutines.launch
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private object WatchColors {
     val Bg = Color.Black
-    val Card = Color(0xFF121922)
-    val CardAlt = Color(0xFF182230)
+    val Surface = Color(0xFF10161F)
+    val SurfaceElevated = Color(0xFF192331)
+    val BubbleIncoming = Color(0xFF1A2433)
+    val BubbleOutgoing = Color(0xFF0B5A46)
     val Emerald = Color(0xFF00E5A3)
     val Cyan = Color(0xFF38BDF8)
     val Amber = Color(0xFFF59E0B)
     val Rose = Color(0xFFF43F5E)
-    val TextPrimary = Color(0xFFF1F5F9)
+    val TextPrimary = Color(0xFFF8FAFC)
     val TextSecondary = Color(0xFF94A3B8)
 }
 
 private val WatchColorScheme = ColorScheme(
     primary = WatchColors.Emerald,
-    onPrimary = Color(0xFF042219),
+    onPrimary = Color(0xFF032118),
     secondary = WatchColors.Cyan,
     onSecondary = Color(0xFF061E2B),
     tertiary = WatchColors.Amber,
     background = WatchColors.Bg,
     onBackground = WatchColors.TextPrimary,
-    surfaceContainer = WatchColors.Card,
+    surfaceContainer = WatchColors.Surface,
     onSurface = WatchColors.TextPrimary,
     onSurfaceVariant = WatchColors.TextSecondary,
     error = WatchColors.Rose
@@ -249,112 +274,240 @@ fun WatchHomeScreen(
     onSyncNow: () -> Unit
 ) {
     val listState = rememberTransformingLazyColumnState()
+    val transformationSpec = rememberTransformationSpec()
     val dev = snapshot.device
     val pinned = snapshot.repeaters.firstOrNull { it.isPinned || it.publicKeyHex == snapshot.pinnedRepeaterKey }
 
-    ScreenScaffold(scrollState = listState) { contentPadding ->
+    ScreenScaffold(
+        scrollState = listState,
+        edgeButton = {
+            EdgeButton(
+                onClick = onSyncNow,
+                buttonSize = EdgeButtonSize.Small,
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = WatchColors.SurfaceElevated,
+                    contentColor = WatchColors.Cyan
+                )
+            ) {
+                Icon(Icons.Rounded.Refresh, contentDescription = "Sync", modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Sync", style = MaterialTheme.typography.labelSmall)
+            }
+        }
+    ) { contentPadding ->
         TransformingLazyColumn(
             state = listState,
             contentPadding = contentPadding,
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            // Compact Radio Status Banner (tappable for Radio Controls)
             item {
                 Card(
                     onClick = onOpenRadio,
-                    colors = CardDefaults.cardColors(containerColor = WatchColors.Card),
-                    modifier = Modifier.fillMaxWidth()
+                    colors = CardDefaults.cardColors(containerColor = WatchColors.Surface),
+                    border = BorderStroke(
+                        1.dp,
+                        (if (dev.bleConnected) WatchColors.Emerald else WatchColors.Rose).copy(alpha = 0.4f)
+                    ),
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = if (dev.bleConnected) Icons.Rounded.BluetoothConnected else Icons.Rounded.BluetoothDisabled,
-                            contentDescription = null,
-                            tint = if (dev.bleConnected) WatchColors.Emerald else WatchColors.Rose,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    (if (dev.bleConnected) WatchColors.Emerald else WatchColors.Rose).copy(alpha = 0.16f)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (dev.bleConnected) Icons.Rounded.BluetoothConnected else Icons.Rounded.BluetoothDisabled,
+                                contentDescription = null,
+                                tint = if (dev.bleConnected) WatchColors.Emerald else WatchColors.Rose,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {
                             Text(
                                 text = dev.selfName.ifBlank { dev.deviceName },
                                 fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.titleSmall,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = if (dev.bleConnected) {
-                                    val pwr = if (!dev.hasBattery) "Station" else if (dev.batteryPercent >= 0) "${dev.batteryPercent}%" else "--"
-                                    "BLE OK · $pwr"
-                                } else if (phoneConnected) {
-                                    "Radio offline (tap)"
-                                } else {
-                                    "Waiting for phone"
+                                text = when {
+                                    dev.bleConnected && !dev.hasBattery -> "Connected · Station"
+                                    dev.bleConnected && dev.batteryPercent >= 0 -> "Connected · ${dev.batteryPercent}%"
+                                    dev.bleConnected -> "Connected"
+                                    phoneConnected -> "Radio offline · Tap"
+                                    else -> "Phone waiting"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (dev.bleConnected) WatchColors.Emerald else WatchColors.Amber
+                                color = if (dev.bleConnected) WatchColors.Emerald else WatchColors.Amber,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
                 }
             }
 
+            // Primary Hub Tile: Messages
             item {
-                Button(
+                val hasUnread = snapshot.unreadCount > 0
+                Card(
                     onClick = onOpenInbox,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (snapshot.unreadCount > 0) WatchColors.Emerald else WatchColors.CardAlt,
-                        contentColor = if (snapshot.unreadCount > 0) Color.Black else WatchColors.TextPrimary
-                    )
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (hasUnread) WatchColors.SurfaceElevated else WatchColors.Surface
+                    ),
+                    border = if (hasUnread) BorderStroke(1.5.dp, WatchColors.Emerald) else null,
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
                 ) {
-                    Icon(Icons.Rounded.ChatBubble, null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        if (snapshot.unreadCount > 0) "Messages (${snapshot.unreadCount})" else "Messages",
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(WatchColors.Emerald.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Rounded.ChatBubble,
+                                contentDescription = null,
+                                tint = WatchColors.Emerald,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("Messages", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                text = if (hasUnread) "${snapshot.unreadCount} unread message(s)" else "DMs, Channels & Rooms",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (hasUnread) WatchColors.Emerald else WatchColors.TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (hasUnread) {
+                            Box(
+                                modifier = Modifier
+                                    .background(WatchColors.Emerald, CircleShape)
+                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    "${snapshot.unreadCount}",
+                                    color = Color.Black,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
+            // Secondary Hub Tile: Repeaters
             item {
-                FilledTonalButton(
+                Card(
                     onClick = onOpenRepeaters,
-                    modifier = Modifier.fillMaxWidth()
+                    colors = CardDefaults.cardColors(containerColor = WatchColors.Surface),
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
                 ) {
-                    Icon(Icons.Rounded.CellTower, null, modifier = Modifier.size(18.dp), tint = WatchColors.Cyan)
-                    Spacer(Modifier.width(8.dp))
-                    val rptText = pinned?.let {
-                        val b = if (it.batteryPercent >= 0) "${it.batteryPercent}%" else "--"
-                        "Repeaters (${it.name.take(6)} $b)"
-                    } ?: "Repeaters (${snapshot.repeaters.size})"
-                    Text(rptText, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(WatchColors.Cyan.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Rounded.CellTower,
+                                contentDescription = null,
+                                tint = WatchColors.Cyan,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("Repeaters", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
+                            val sub = pinned?.let {
+                                val b = if (it.batteryPercent >= 0) "${it.batteryPercent}%" else "Pinned"
+                                "★ ${it.name} · $b"
+                            } ?: "${snapshot.repeaters.size} discovered"
+                            Text(
+                                text = sub,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = WatchColors.TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
             }
 
+            // Bottom Quick Utility Row: Alerts & Radio (icon buttons with crisp labels)
             item {
-                FilledTonalButton(
-                    onClick = onOpenFilters,
-                    modifier = Modifier.fillMaxWidth()
+                val transform = SurfaceTransformation(transformationSpec)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
+                        .graphicsLayer { with(transform) { applyContainerTransformation() } }
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally)
                 ) {
-                    Icon(
-                        if (snapshot.filters.muteAll) Icons.Rounded.NotificationsOff else Icons.Rounded.Tune,
-                        null,
-                        modifier = Modifier.size(18.dp),
-                        tint = if (snapshot.filters.muteAll) WatchColors.Amber else WatchColors.TextPrimary
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(if (snapshot.filters.muteAll) "Alerts: MUTED" else "Alerts & Filters")
-                }
-            }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        FilledTonalIconButton(
+                            onClick = onOpenFilters,
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = if (snapshot.filters.muteAll) WatchColors.Amber.copy(alpha = 0.25f) else WatchColors.SurfaceElevated,
+                                contentColor = if (snapshot.filters.muteAll) WatchColors.Amber else WatchColors.TextPrimary
+                            )
+                        ) {
+                            Icon(
+                                if (snapshot.filters.muteAll) Icons.Rounded.NotificationsOff else Icons.Rounded.Tune,
+                                contentDescription = "Alerts"
+                            )
+                        }
+                        Text(
+                            if (snapshot.filters.muteAll) "Muted" else "Alerts",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (snapshot.filters.muteAll) WatchColors.Amber else WatchColors.TextSecondary
+                        )
+                    }
 
-            item {
-                OutlinedButton(
-                    onClick = onSyncNow,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Sync Phone")
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        FilledTonalIconButton(
+                            onClick = onOpenRadio,
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = WatchColors.SurfaceElevated,
+                                contentColor = WatchColors.Cyan
+                            )
+                        ) {
+                            Icon(Icons.Rounded.Router, contentDescription = "Radio")
+                        }
+                        Text(
+                            "Radio",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = WatchColors.TextSecondary
+                        )
+                    }
                 }
             }
         }
@@ -368,6 +521,7 @@ fun WatchInboxScreen(
     onOpenThread: (String) -> Unit
 ) {
     val listState = rememberTransformingLazyColumnState()
+    val transformationSpec = rememberTransformationSpec()
     var section by remember { mutableIntStateOf(0) } // 0 = DMs, 1 = #Ch, 2 = Rooms
     var unreadOnly by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
@@ -390,12 +544,12 @@ fun WatchInboxScreen(
         val map = linkedMapOf<String, ConvItem>()
         snapshot.channels.forEach { ch ->
             val id = "ch:${ch.index}"
-            map[id] = ConvItem(id, cleanChannelTitle(ch.name), "Channel", 0, ConversationType.CHANNEL, 0L, ch.name)
+            map[id] = ConvItem(id, cleanChannelTitle(ch.name), "No messages yet", 0, ConversationType.CHANNEL, 0L, ch.name)
         }
         snapshot.contacts.filter { it.nodeType == NodeType.CHAT || it.nodeType == NodeType.ROOM }.forEach { c ->
             val id = "dm:${c.prefixHex.lowercase()}"
             val t = if (c.nodeType == NodeType.ROOM) ConversationType.ROOM else ConversationType.DM
-            map[id] = ConvItem(id, c.name, if (t == ConversationType.ROOM) "Room" else "Direct", 0, t, 0L, c.name)
+            map[id] = ConvItem(id, c.name, if (t == ConversationType.ROOM) "Room server" else "Direct chat", 0, t, 0L, c.name)
         }
         snapshot.messages.groupBy { it.conversationId }.forEach { (id, msgs) ->
             val latest = msgs.maxByOrNull { it.timestampSec } ?: return@forEach
@@ -408,10 +562,13 @@ fun WatchInboxScreen(
             } else {
                 latest.conversationTitle
             }
+            val previewText = if (latest.isOutgoing) "You: ${latest.text}" else {
+                if (latest.conversationType == ConversationType.DM) latest.text else "${latest.senderName}: ${latest.text}"
+            }
             map[id] = ConvItem(
                 id = id,
                 title = existing?.title ?: fallbackTitle,
-                preview = "${latest.senderName}: ${latest.text}",
+                preview = previewText,
                 unread = unread,
                 type = latest.conversationType,
                 lastTimestampSec = latest.timestampSec,
@@ -447,50 +604,80 @@ fun WatchInboxScreen(
             (q.isEmpty() || conv.title.lowercase().contains(q) || conv.searchBlob.lowercase().contains(q))
     }
 
-    ScreenScaffold(scrollState = listState) { contentPadding ->
+    val inboxListContent: @Composable (PaddingValues) -> Unit = { contentPadding ->
         TransformingLazyColumn(
             state = listState,
             contentPadding = contentPadding,
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            // Curved-safe header: 3 centered compact pills inset from the round bezel
             item {
+                ListHeader(
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier.transformedHeight(this, transformationSpec)
+                ) {
+                    Text(
+                        when (section) {
+                            0 -> "Direct Messages"
+                            1 -> "Channels"
+                            else -> "Rooms"
+                        },
+                        color = WatchColors.TextPrimary
+                    )
+                }
+            }
+
+            // Curved-safe category selector + compact filters
+            item {
+                val transform = SurfaceTransformation(transformationSpec)
                 Column(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
+                        .graphicsLayer { with(transform) { applyContainerTransformation() } }
+                        .padding(horizontal = 10.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)
                     ) {
                         listOf(0 to "DMs", 1 to "#Ch", 2 to "Rooms").forEach { (idx, label) ->
+                            val selected = section == idx
+                            val count = conversations.filter {
+                                it.type == when (idx) {
+                                    0 -> ConversationType.DM
+                                    1 -> ConversationType.CHANNEL
+                                    else -> ConversationType.ROOM
+                                }
+                            }.sumOf { it.unread }
                             CompactButton(
                                 onClick = { section = idx },
                                 colors = ButtonDefaults.filledTonalButtonColors(
-                                    containerColor = if (section == idx) WatchColors.Emerald else WatchColors.CardAlt,
-                                    contentColor = if (section == idx) Color.Black else WatchColors.TextPrimary
+                                    containerColor = if (selected) WatchColors.Emerald else WatchColors.SurfaceElevated,
+                                    contentColor = if (selected) Color.Black else WatchColors.TextPrimary
                                 ),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
                             ) {
-                                Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                                Text(
+                                    if (count > 0) "$label·$count" else label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1
+                                )
                             }
                         }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)
-                    ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
                         CompactButton(
                             onClick = { unreadOnly = !unreadOnly },
                             colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = if (unreadOnly) WatchColors.Cyan else WatchColors.Card,
+                                containerColor = if (unreadOnly) WatchColors.Cyan else WatchColors.Surface,
                                 contentColor = if (unreadOnly) Color.Black else WatchColors.TextSecondary
                             ),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                         ) {
-                            Text(if (unreadOnly) "Unread ✓" else "Unread", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                            Text(if (unreadOnly) "Unread ✓" else "Unread", style = MaterialTheme.typography.labelSmall)
                         }
                         CompactButton(
                             onClick = {
@@ -498,13 +685,13 @@ fun WatchInboxScreen(
                                     searchQuery = ""
                                 } else {
                                     val intent = RemoteInputIntentHelper.createActionRemoteInputIntent()
-                                    val ri = RemoteInput.Builder("watch_inbox_search").setLabel("Search").build()
+                                    val ri = RemoteInput.Builder("watch_inbox_search").setLabel("Search chats").build()
                                     RemoteInputIntentHelper.putRemoteInputsExtra(intent, listOf(ri))
                                     searchLauncher.launch(intent)
                                 }
                             },
                             colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = if (searchQuery.isNotEmpty()) WatchColors.Amber else WatchColors.Card,
+                                containerColor = if (searchQuery.isNotEmpty()) WatchColors.Amber else WatchColors.Surface,
                                 contentColor = if (searchQuery.isNotEmpty()) Color.Black else WatchColors.TextSecondary
                             ),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
@@ -512,23 +699,14 @@ fun WatchInboxScreen(
                             Icon(
                                 if (searchQuery.isNotEmpty()) Icons.Rounded.Close else Icons.Rounded.Search,
                                 null,
-                                modifier = Modifier.size(14.dp)
+                                modifier = Modifier.size(13.dp)
                             )
                             Spacer(Modifier.width(4.dp))
                             Text(
                                 if (searchQuery.isNotEmpty()) searchQuery.take(6) else "Find",
-                                style = MaterialTheme.typography.labelSmall,
-                                maxLines = 1
+                                style = MaterialTheme.typography.labelSmall
                             )
                         }
-                    }
-                }
-            }
-
-            if (snapshot.unreadCount > 0) {
-                item {
-                    OutlinedButton(onClick = { repo.markAllRead() }, modifier = Modifier.fillMaxWidth()) {
-                        Text("Mark All Read (${snapshot.unreadCount})")
                     }
                 }
             }
@@ -537,11 +715,14 @@ fun WatchInboxScreen(
                 item {
                     Card(
                         onClick = { repo.requestSyncNow() },
-                        colors = CardDefaults.cardColors(containerColor = WatchColors.Card),
-                        modifier = Modifier.fillMaxWidth()
+                        colors = CardDefaults.cardColors(containerColor = WatchColors.Surface),
+                        transformation = SurfaceTransformation(transformationSpec),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .transformedHeight(this, transformationSpec)
                     ) {
                         Text(
-                            text = if (q.isNotEmpty()) "No match for “$searchQuery”" else "Empty here. Tap to sync from phone.",
+                            text = if (q.isNotEmpty()) "No match for “$searchQuery”" else "No chats yet · Tap to sync",
                             style = MaterialTheme.typography.bodySmall,
                             color = WatchColors.TextSecondary,
                             textAlign = TextAlign.Center,
@@ -551,28 +732,81 @@ fun WatchInboxScreen(
                 }
             }
 
+            // Google Messages-style conversation rows with circular avatars
             items(filtered, key = { it.id }) { conv ->
+                val avatarColor = when (conv.type) {
+                    ConversationType.DM -> WatchColors.Cyan
+                    ConversationType.CHANNEL -> WatchColors.Emerald
+                    ConversationType.ROOM -> WatchColors.Amber
+                }
+                val avatarChar = when (conv.type) {
+                    ConversationType.CHANNEL -> "#"
+                    ConversationType.ROOM -> "R"
+                    ConversationType.DM -> conv.title.firstOrNull()?.uppercase() ?: "?"
+                }
+                val hasUnread = conv.unread > 0
+
                 Card(
                     onClick = { onOpenThread(conv.id) },
                     colors = CardDefaults.cardColors(
-                        containerColor = if (conv.unread > 0) WatchColors.CardAlt else WatchColors.Card
+                        containerColor = if (hasUnread) WatchColors.SurfaceElevated else WatchColors.Surface
                     ),
-                    border = if (conv.unread > 0) BorderStroke(1.5.dp, WatchColors.Emerald) else null,
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    border = if (hasUnread) BorderStroke(1.5.dp, WatchColors.Emerald) else null,
+                    shape = RoundedCornerShape(20.dp),
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(conv.title, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(avatarColor.copy(alpha = 0.2f))
+                                .border(1.dp, avatarColor.copy(alpha = 0.55f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
                             Text(
-                                conv.preview,
+                                text = avatarChar,
+                                color = avatarColor,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = conv.title,
+                                    fontWeight = if (hasUnread) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (conv.lastTimestampSec > 0L) {
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = formatShortAge(conv.lastTimestampSec),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (hasUnread) WatchColors.Emerald else WatchColors.TextSecondary,
+                                        fontSize = 10.sp
+                                    )
+                                }
+                            }
+                            Text(
+                                text = conv.preview,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = WatchColors.TextSecondary,
+                                color = if (hasUnread) WatchColors.TextPrimary else WatchColors.TextSecondary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        if (conv.unread > 0) {
+                        if (hasUnread) {
                             Spacer(Modifier.width(6.dp))
                             Box(
                                 modifier = Modifier
@@ -584,7 +818,7 @@ fun WatchInboxScreen(
                                     "${conv.unread}",
                                     color = Color.Black,
                                     style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold
+                                    fontWeight = FontWeight.ExtraBold
                                 )
                             }
                         }
@@ -592,6 +826,28 @@ fun WatchInboxScreen(
                 }
             }
         }
+    }
+
+    if (snapshot.unreadCount > 0) {
+        ScreenScaffold(
+            scrollState = listState,
+            edgeButton = {
+                EdgeButton(
+                    onClick = { repo.markAllRead() },
+                    buttonSize = EdgeButtonSize.Small,
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = WatchColors.SurfaceElevated,
+                        contentColor = WatchColors.Emerald
+                    )
+                ) {
+                    Icon(Icons.Rounded.DoneAll, contentDescription = "Mark all read", modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Read All", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        ) { inboxListContent(it) }
+    } else {
+        ScreenScaffold(scrollState = listState) { inboxListContent(it) }
     }
 }
 
@@ -602,15 +858,47 @@ fun WatchThreadScreen(
     repo: WatchRepository
 ) {
     val listState = rememberTransformingLazyColumnState()
+    val transformationSpec = rememberTransformationSpec()
+
+    // Chronological order (oldest -> newest at the bottom, like Google Messages!)
     val thread = remember(snapshot.messages, convId) {
-        snapshot.messages.filter { it.conversationId == convId }.sortedByDescending { it.timestampSec }
+        snapshot.messages
+            .filter { it.conversationId == convId }
+            .sortedBy { it.timestampSec }
+            .takeLast(25)
     }
+
+    val convTitle = remember(snapshot, convId, thread) {
+        when {
+            convId.startsWith("ch:") -> {
+                val idx = convId.removePrefix("ch:").toIntOrNull()
+                val raw = snapshot.channels.firstOrNull { it.index == idx }?.name
+                    ?: thread.lastOrNull()?.conversationTitle
+                    ?: "Channel"
+                if (raw.startsWith("#")) raw else "#$raw"
+            }
+            else -> {
+                val prefix = convId.removePrefix("dm:")
+                snapshot.contacts.firstOrNull { it.publicKeyHex.startsWith(prefix, ignoreCase = true) }?.name
+                    ?: thread.lastOrNull()?.conversationTitle
+                    ?: prefix.take(8)
+            }
+        }
+    }
+
     val muted = convId in snapshot.filters.mutedConversationIds
     var showQuickReplies by remember { mutableStateOf(false) }
     var pendingQuickReply by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(convId) {
         repo.markConversationRead(convId)
+    }
+
+    // Scroll straight to the newest message + reply dock at the bottom
+    LaunchedEffect(convId, thread.size) {
+        if (thread.isNotEmpty()) {
+            listState.scrollToItem(thread.size)
+        }
     }
 
     val sendText: (String) -> Unit = { txt ->
@@ -635,92 +923,201 @@ fun WatchThreadScreen(
         if (!text.isNullOrEmpty()) sendText(text)
     }
 
+    // Native Wear OS Confirmation Dialog for Quick Replies (zero accidental wrist sends)
+    AlertDialog(
+        visible = pendingQuickReply != null,
+        onDismissRequest = { pendingQuickReply = null },
+        title = { Text("Send Reply?") },
+        text = { Text("“${pendingQuickReply.orEmpty()}”") },
+        confirmButton = {
+            AlertDialogDefaults.ConfirmButton(
+                onClick = {
+                    val toSend = pendingQuickReply
+                    pendingQuickReply = null
+                    showQuickReplies = false
+                    if (!toSend.isNullOrBlank()) sendText(toSend)
+                }
+            )
+        },
+        dismissButton = {
+            AlertDialogDefaults.DismissButton(onClick = { pendingQuickReply = null })
+        }
+    )
+
     ScreenScaffold(scrollState = listState) { contentPadding ->
         TransformingLazyColumn(
             state = listState,
             contentPadding = contentPadding,
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            if (pendingQuickReply != null) {
-                val qrToSend = pendingQuickReply!!
+            // Conversation Header
+            item {
+                ListHeader(
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier.transformedHeight(this, transformationSpec)
+                ) {
+                    Text(convTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+
+            if (thread.isEmpty()) {
                 item {
-                    Card(
-                        onClick = {},
-                        colors = CardDefaults.cardColors(containerColor = WatchColors.CardAlt),
-                        border = BorderStroke(1.5.dp, WatchColors.Amber),
-                        modifier = Modifier.fillMaxWidth()
+                    val transform = SurfaceTransformation(transformationSpec)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .transformedHeight(this, transformationSpec)
+                            .graphicsLayer { with(transform) { applyContainerTransformation() } }
+                            .padding(vertical = 12.dp),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                "Send quick reply?",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = WatchColors.Amber,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text("“$qrToSend”", style = MaterialTheme.typography.bodyMedium)
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Button(
-                                    onClick = {
-                                        sendText(qrToSend)
-                                        pendingQuickReply = null
-                                        showQuickReplies = false
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                ) { Text("Send", maxLines = 1) }
-                                OutlinedButton(
-                                    onClick = { pendingQuickReply = null },
-                                    modifier = Modifier.weight(1f)
-                                ) { Text("Cancel", maxLines = 1) }
-                            }
-                        }
+                        Text(
+                            "No messages yet.\nUse Reply below to start chatting.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = WatchColors.TextSecondary,
+                            textAlign = TextAlign.Center
+                        )
                     }
                 }
             }
 
-            item {
-                Button(
-                    onClick = {
-                        val intent = RemoteInputIntentHelper.createActionRemoteInputIntent()
-                        val remoteInput = RemoteInput.Builder("watch_voice_reply")
-                            .setLabel("Reply on MeshCore")
-                            .build()
-                        RemoteInputIntentHelper.putRemoteInputsExtra(intent, listOf(remoteInput))
-                        voiceLauncher.launch(intent)
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(Icons.Rounded.Mic, null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Voice / Type Reply")
+            // Google Messages-style chat bubbles: Left = incoming, Right = outgoing
+            items(thread, key = { it.id }) { msg: MeshMessage ->
+                val transform = SurfaceTransformation(transformationSpec)
+                val bubbleShape = if (msg.isOutgoing) {
+                    RoundedCornerShape(topStart = 18.dp, topEnd = 4.dp, bottomStart = 18.dp, bottomEnd = 18.dp)
+                } else {
+                    RoundedCornerShape(topStart = 4.dp, topEnd = 18.dp, bottomStart = 18.dp, bottomEnd = 18.dp)
                 }
-            }
 
-            item {
-                FilledTonalButton(
-                    onClick = { showQuickReplies = !showQuickReplies },
-                    modifier = Modifier.fillMaxWidth()
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
+                        .graphicsLayer { with(transform) { applyContainerTransformation() } }
+                        .padding(horizontal = 4.dp),
+                    horizontalAlignment = if (msg.isOutgoing) Alignment.End else Alignment.Start
                 ) {
-                    Icon(
-                        if (showQuickReplies) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
-                        null,
-                        modifier = Modifier.size(18.dp)
+                    if (!msg.isOutgoing) {
+                        Text(
+                            text = "${msg.senderName}${msg.snr?.let { " · ${"%.1f".format(it)}dB" } ?: ""}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = WatchColors.Cyan,
+                            fontSize = 10.sp,
+                            modifier = Modifier.padding(start = 6.dp, bottom = 2.dp)
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .widthIn(max = 152.dp)
+                            .clip(bubbleShape)
+                            .background(if (msg.isOutgoing) WatchColors.BubbleOutgoing else WatchColors.BubbleIncoming)
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = msg.text,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = WatchColors.TextPrimary
+                        )
+                    }
+                    Text(
+                        text = buildString {
+                            append(formatClockTime(msg.timestampSec))
+                            if (msg.isOutgoing) {
+                                append(if (msg.isAcked) " · ✓" else " · Sent")
+                            }
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (msg.isOutgoing && msg.isAcked) WatchColors.Emerald else WatchColors.TextSecondary,
+                        fontSize = 9.sp,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
                     )
-                    Spacer(Modifier.width(6.dp))
-                    Text("Quick Replies (${snapshot.filters.quickReplies.size})")
                 }
             }
 
+            // Bottom Reply Dock (positioned at the bottom like Google Messages for Wear OS)
+            item {
+                val transform = SurfaceTransformation(transformationSpec)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
+                        .graphicsLayer { with(transform) { applyContainerTransformation() } }
+                        .padding(top = 8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilledIconButton(
+                            onClick = {
+                                val intent = RemoteInputIntentHelper.createActionRemoteInputIntent()
+                                val remoteInput = RemoteInput.Builder("watch_voice_reply")
+                                    .setLabel("Reply to $convTitle")
+                                    .build()
+                                RemoteInputIntentHelper.putRemoteInputsExtra(intent, listOf(remoteInput))
+                                voiceLauncher.launch(intent)
+                            },
+                            colors = IconButtonDefaults.filledIconButtonColors(
+                                containerColor = WatchColors.Emerald,
+                                contentColor = Color.Black
+                            )
+                        ) {
+                            Icon(Icons.Rounded.Mic, contentDescription = "Voice or Type Reply")
+                        }
+
+                        FilledTonalIconButton(
+                            onClick = { showQuickReplies = !showQuickReplies },
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = if (showQuickReplies) WatchColors.Cyan else WatchColors.SurfaceElevated,
+                                contentColor = if (showQuickReplies) Color.Black else WatchColors.TextPrimary
+                            )
+                        ) {
+                            Icon(
+                                if (showQuickReplies) Icons.Rounded.KeyboardArrowUp else Icons.AutoMirrored.Rounded.Reply,
+                                contentDescription = "Quick Replies"
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Voice / Type   ·   Quick Replies",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = WatchColors.TextSecondary,
+                        fontSize = 10.sp
+                    )
+                }
+            }
+
+            // Collapsible Quick Replies Dropdown (hidden until tapped)
             if (showQuickReplies) {
                 items(snapshot.filters.quickReplies) { qr ->
                     FilledTonalButton(
                         onClick = { pendingQuickReply = qr },
-                        colors = ButtonDefaults.filledTonalButtonColors(containerColor = WatchColors.CardAlt),
-                        modifier = Modifier.fillMaxWidth()
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = WatchColors.SurfaceElevated,
+                            contentColor = WatchColors.TextPrimary
+                        ),
+                        transformation = SurfaceTransformation(transformationSpec),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .transformedHeight(this, transformationSpec)
                     ) {
                         Icon(Icons.AutoMirrored.Rounded.Send, null, modifier = Modifier.size(14.dp), tint = WatchColors.Cyan)
-                        Spacer(Modifier.width(6.dp))
+                        Spacer(Modifier.width(8.dp))
                         Text(qr, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
+                }
+            }
+
+            // Chat Options clearly separated at the bottom
+            item {
+                ListSubHeader(
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier.transformedHeight(this, transformationSpec)
+                ) {
+                    Text("Chat Options")
                 }
             }
 
@@ -728,35 +1125,12 @@ fun WatchThreadScreen(
                 SwitchButton(
                     checked = muted,
                     onCheckedChange = { repo.toggleConversationMute(convId) },
-                    modifier = Modifier.fillMaxWidth()
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
                 ) {
                     Text("Mute this chat")
-                }
-            }
-
-            items(thread.take(15), key = { it.id }) { msg: MeshMessage ->
-                Card(
-                    onClick = {},
-                    colors = CardDefaults.cardColors(
-                        containerColor = if (msg.isOutgoing) Color(0xFF0A2A22) else WatchColors.Card
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column {
-                        Text(
-                            text = "${msg.senderName}${msg.snr?.let { " · ${"%.1f".format(it)}dB" } ?: ""}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = WatchColors.Cyan
-                        )
-                        Text(msg.text, style = MaterialTheme.typography.bodyMedium)
-                        if (msg.isOutgoing) {
-                            Text(
-                                if (msg.isAcked) "✓ ACK" else "Sent",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (msg.isAcked) WatchColors.Emerald else WatchColors.TextSecondary
-                            )
-                        }
-                    }
                 }
             }
         }
@@ -770,6 +1144,7 @@ fun WatchRepeatersScreen(
     onSelectRepeater: (String) -> Unit
 ) {
     val listState = rememberTransformingLazyColumnState()
+    val transformationSpec = rememberTransformationSpec()
     var favOnly by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
 
@@ -804,59 +1179,78 @@ fun WatchRepeatersScreen(
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             item {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ListHeader(
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier.transformedHeight(this, transformationSpec)
                 ) {
-                    Text("Repeaters (${sortedRepeaters.size})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)) {
-                        CompactButton(
-                            onClick = { favOnly = !favOnly },
-                            colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = if (favOnly) WatchColors.Amber else WatchColors.CardAlt,
-                                contentColor = if (favOnly) Color.Black else WatchColors.TextPrimary
-                            ),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                        ) {
-                            Text(if (favOnly) "★ Favs ✓" else "★ Favs", style = MaterialTheme.typography.labelSmall, maxLines = 1)
-                        }
-                        CompactButton(
-                            onClick = {
-                                if (searchQuery.isNotEmpty()) {
-                                    searchQuery = ""
-                                } else {
-                                    val intent = RemoteInputIntentHelper.createActionRemoteInputIntent()
-                                    val ri = RemoteInput.Builder("watch_rpt_search").setLabel("Search repeaters").build()
-                                    RemoteInputIntentHelper.putRemoteInputsExtra(intent, listOf(ri))
-                                    searchLauncher.launch(intent)
-                                }
-                            },
-                            colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = if (searchQuery.isNotEmpty()) WatchColors.Cyan else WatchColors.CardAlt,
-                                contentColor = if (searchQuery.isNotEmpty()) Color.Black else WatchColors.TextPrimary
-                            ),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                        ) {
-                            Icon(
-                                if (searchQuery.isNotEmpty()) Icons.Rounded.Close else Icons.Rounded.Search,
-                                null,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text(if (searchQuery.isNotEmpty()) searchQuery.take(6) else "Find", style = MaterialTheme.typography.labelSmall, maxLines = 1)
-                        }
+                    Text("Repeaters (${sortedRepeaters.size})")
+                }
+            }
+
+            item {
+                val transform = SurfaceTransformation(transformationSpec)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
+                        .graphicsLayer { with(transform) { applyContainerTransformation() } }
+                        .padding(horizontal = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)
+                ) {
+                    CompactButton(
+                        onClick = { favOnly = !favOnly },
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = if (favOnly) WatchColors.Amber else WatchColors.SurfaceElevated,
+                            contentColor = if (favOnly) Color.Black else WatchColors.TextPrimary
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text(if (favOnly) "★ Favs ✓" else "★ Favs", style = MaterialTheme.typography.labelSmall)
+                    }
+                    CompactButton(
+                        onClick = {
+                            if (searchQuery.isNotEmpty()) {
+                                searchQuery = ""
+                            } else {
+                                val intent = RemoteInputIntentHelper.createActionRemoteInputIntent()
+                                val ri = RemoteInput.Builder("watch_rpt_search").setLabel("Search repeaters").build()
+                                RemoteInputIntentHelper.putRemoteInputsExtra(intent, listOf(ri))
+                                searchLauncher.launch(intent)
+                            }
+                        },
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = if (searchQuery.isNotEmpty()) WatchColors.Cyan else WatchColors.SurfaceElevated,
+                            contentColor = if (searchQuery.isNotEmpty()) Color.Black else WatchColors.TextPrimary
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Icon(
+                            if (searchQuery.isNotEmpty()) Icons.Rounded.Close else Icons.Rounded.Search,
+                            null,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (searchQuery.isNotEmpty()) searchQuery.take(6) else "Find", style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
 
             if (sortedRepeaters.isEmpty()) {
                 item {
-                    Card(onClick = { repo.requestSyncNow() }, modifier = Modifier.fillMaxWidth()) {
+                    Card(
+                        onClick = { repo.requestSyncNow() },
+                        colors = CardDefaults.cardColors(containerColor = WatchColors.Surface),
+                        transformation = SurfaceTransformation(transformationSpec),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .transformedHeight(this, transformationSpec)
+                    ) {
                         Text(
-                            if (snapshot.repeaters.isEmpty()) "No repeaters yet. Tap to sync from phone." else "No repeaters match filter.",
+                            if (snapshot.repeaters.isEmpty()) "No repeaters yet · Tap to sync" else "No repeaters match filter",
                             color = WatchColors.TextSecondary,
-                            style = MaterialTheme.typography.bodySmall
+                            style = MaterialTheme.typography.bodySmall,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth()
                         )
                     }
                 }
@@ -865,10 +1259,29 @@ fun WatchRepeatersScreen(
             items(sortedRepeaters, key = { it.publicKeyHex }) { r ->
                 Card(
                     onClick = { onSelectRepeater(r.publicKeyHex) },
-                    colors = CardDefaults.cardColors(containerColor = WatchColors.Card),
-                    modifier = Modifier.fillMaxWidth()
+                    colors = CardDefaults.cardColors(containerColor = WatchColors.Surface),
+                    border = if (r.isPinned) BorderStroke(1.dp, WatchColors.Amber.copy(alpha = 0.65f)) else null,
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background((if (r.isPinned) WatchColors.Amber else WatchColors.Cyan).copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                if (r.isPinned) Icons.Rounded.Star else Icons.Rounded.CellTower,
+                                contentDescription = null,
+                                tint = if (r.isPinned) WatchColors.Amber else WatchColors.Cyan,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {
                             Text(r.name, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(
@@ -887,9 +1300,6 @@ fun WatchRepeatersScreen(
                                 }
                             )
                         }
-                        if (r.isPinned) {
-                            Icon(Icons.Rounded.Star, null, tint = WatchColors.Amber, modifier = Modifier.size(18.dp))
-                        }
                     }
                 }
             }
@@ -904,6 +1314,7 @@ fun WatchRepeaterDetailScreen(
     repo: WatchRepository
 ) {
     val listState = rememberTransformingLazyColumnState()
+    val transformationSpec = rememberTransformationSpec()
     val repeater = snapshot.repeaters.firstOrNull { it.publicKeyHex == pubKeyHex }
     var confirmReboot by remember { mutableStateOf(false) }
 
@@ -916,6 +1327,24 @@ fun WatchRepeaterDetailScreen(
             ?.trim()
         if (!cmd.isNullOrEmpty()) repo.sendRepeaterCli(pubKeyHex, cmd)
     }
+
+    AlertDialog(
+        visible = confirmReboot,
+        onDismissRequest = { confirmReboot = false },
+        title = { Text("Reboot ${repeater?.name ?: "Repeater"}?") },
+        text = { Text("This restarts the remote repeater over the mesh.") },
+        confirmButton = {
+            AlertDialogDefaults.ConfirmButton(
+                onClick = {
+                    confirmReboot = false
+                    repo.sendRepeaterCli(pubKeyHex, "reboot")
+                }
+            )
+        },
+        dismissButton = {
+            AlertDialogDefaults.DismissButton(onClick = { confirmReboot = false })
+        }
+    )
 
     ScreenScaffold(scrollState = listState) { contentPadding ->
         TransformingLazyColumn(
@@ -932,9 +1361,25 @@ fun WatchRepeaterDetailScreen(
             val canOperate = repeater.isLoggedIn || (repeater.hasSavedPassword && repeater.hasLoggedInBefore)
 
             item {
-                Card(onClick = {}, colors = CardDefaults.cardColors(containerColor = WatchColors.Card), modifier = Modifier.fillMaxWidth()) {
-                    Column {
-                        Text(repeater.name, fontWeight = FontWeight.Bold, color = WatchColors.Cyan)
+                ListHeader(
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier.transformedHeight(this, transformationSpec)
+                ) {
+                    Text(repeater.name, color = WatchColors.Cyan, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+
+            // Telemetry Dashboard Card (2x2 clean grid)
+            item {
+                Card(
+                    onClick = {},
+                    colors = CardDefaults.cardColors(containerColor = WatchColors.Surface),
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (repeater.pendingAction != null) {
                             Text(repeater.pendingAction!!, style = MaterialTheme.typography.labelSmall, color = WatchColors.Amber)
                         } else if (!repeater.lastActionFeedback.isNullOrBlank()) {
@@ -944,25 +1389,25 @@ fun WatchRepeaterDetailScreen(
                                 color = if (repeater.lastActionFeedback!!.startsWith("✗")) WatchColors.Rose else WatchColors.Emerald
                             )
                         }
+
                         if (repeater.batteryMv > 0) {
-                            Text(
-                                "Batt: ${repeater.batteryPercent}% (${repeater.batteryMv}mV)",
-                                color = WatchColors.Emerald,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                "SNR ${repeater.lastSnrDb}dB · Noise ${repeater.noiseFloorDbm}dBm",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = WatchColors.TextSecondary
-                            )
-                            Text(
-                                "Up ${repeater.uptimeSecs / 3600}h · Q:${repeater.txQueueLen} · RX:${repeater.packetsRecv}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = WatchColors.TextSecondary
-                            )
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                StatTile("BATT", "${repeater.batteryPercent}%", WatchColors.Emerald)
+                                StatTile("SNR", "${repeater.lastSnrDb}dB", WatchColors.Cyan)
+                            }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                StatTile("NOISE", "${repeater.noiseFloorDbm}dBm", WatchColors.TextPrimary)
+                                StatTile("UPTIME", "${repeater.uptimeSecs / 3600}h", WatchColors.TextPrimary)
+                            }
                         } else if (!repeater.hasSavedPassword && !repeater.isLoggedIn) {
                             Text(
                                 "Save password on the phone app first to unlock remote controls.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = WatchColors.TextSecondary
+                            )
+                        } else {
+                            Text(
+                                "Tap Status below to fetch live telemetry.",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = WatchColors.TextSecondary
                             )
@@ -975,7 +1420,10 @@ fun WatchRepeaterDetailScreen(
                 SwitchButton(
                     checked = repeater.isPinned,
                     onCheckedChange = { repo.pinRepeater(pubKeyHex) },
-                    modifier = Modifier.fillMaxWidth()
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
                 ) {
                     Icon(if (repeater.isPinned) Icons.Rounded.Star else Icons.Rounded.StarOutline, null, tint = WatchColors.Amber)
                     Spacer(Modifier.width(6.dp))
@@ -988,7 +1436,10 @@ fun WatchRepeaterDetailScreen(
                     Button(
                         enabled = !isBusy,
                         onClick = { repo.loginRepeater(pubKeyHex) },
-                        modifier = Modifier.fillMaxWidth()
+                        transformation = SurfaceTransformation(transformationSpec),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .transformedHeight(this, transformationSpec)
                     ) {
                         Text("Login (Saved Pwd)")
                     }
@@ -997,12 +1448,26 @@ fun WatchRepeaterDetailScreen(
 
             if (canOperate) {
                 item {
+                    ListSubHeader(
+                        transformation = SurfaceTransformation(transformationSpec),
+                        modifier = Modifier.transformedHeight(this, transformationSpec)
+                    ) {
+                        Text("Repeater Controls")
+                    }
+                }
+
+                item {
                     FilledTonalButton(
                         enabled = !isBusy,
                         onClick = { repo.requestRepeaterStatus(pubKeyHex) },
-                        modifier = Modifier.fillMaxWidth()
+                        transformation = SurfaceTransformation(transformationSpec),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .transformedHeight(this, transformationSpec)
                     ) {
-                        Text(if (isBusy) "Working..." else "Refresh Telemetry")
+                        Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(16.dp), tint = WatchColors.Emerald)
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (isBusy) "Working..." else "Refresh Status")
                     }
                 }
 
@@ -1010,8 +1475,13 @@ fun WatchRepeaterDetailScreen(
                     FilledTonalButton(
                         enabled = !isBusy,
                         onClick = { repo.requestRepeaterNeighbours(pubKeyHex) },
-                        modifier = Modifier.fillMaxWidth()
+                        transformation = SurfaceTransformation(transformationSpec),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .transformedHeight(this, transformationSpec)
                     ) {
+                        Icon(Icons.Rounded.CellTower, null, modifier = Modifier.size(16.dp), tint = WatchColors.Cyan)
+                        Spacer(Modifier.width(8.dp))
                         Text("Fetch Neighbors")
                     }
                 }
@@ -1020,7 +1490,10 @@ fun WatchRepeaterDetailScreen(
                     FilledTonalButton(
                         enabled = !isBusy,
                         onClick = { repo.sendRepeaterCli(pubKeyHex, "advert") },
-                        modifier = Modifier.fillMaxWidth()
+                        transformation = SurfaceTransformation(transformationSpec),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .transformedHeight(this, transformationSpec)
                     ) {
                         Text("Trigger Advert")
                     }
@@ -1035,56 +1508,82 @@ fun WatchRepeaterDetailScreen(
                             RemoteInputIntentHelper.putRemoteInputsExtra(intent, listOf(ri))
                             cliLauncher.launch(intent)
                         },
-                        modifier = Modifier.fillMaxWidth()
+                        transformation = SurfaceTransformation(transformationSpec),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .transformedHeight(this, transformationSpec)
                     ) {
                         Icon(Icons.Rounded.Terminal, null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
+                        Spacer(Modifier.width(8.dp))
                         Text("Voice / Type CLI")
                     }
                 }
 
                 item {
-                    if (!confirmReboot) {
-                        OutlinedButton(
-                            enabled = !isBusy,
-                            onClick = { confirmReboot = true },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("Reboot Repeater", color = WatchColors.Rose)
-                        }
-                    } else {
-                        Button(
-                            onClick = {
-                                confirmReboot = false
-                                repo.sendRepeaterCli(pubKeyHex, "reboot")
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = WatchColors.Rose),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("Confirm Reboot!")
-                        }
+                    OutlinedButton(
+                        enabled = !isBusy,
+                        onClick = { confirmReboot = true },
+                        transformation = SurfaceTransformation(transformationSpec),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .transformedHeight(this, transformationSpec)
+                    ) {
+                        Icon(Icons.Rounded.PowerSettingsNew, null, modifier = Modifier.size(16.dp), tint = WatchColors.Rose)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Reboot Repeater", color = WatchColors.Rose)
                     }
                 }
             }
 
             if (repeater.neighbours.isNotEmpty()) {
                 item {
-                    Text("Neighbors (${repeater.neighbours.size})", style = MaterialTheme.typography.labelMedium, color = WatchColors.Cyan)
+                    ListSubHeader(
+                        transformation = SurfaceTransformation(transformationSpec),
+                        modifier = Modifier.transformedHeight(this, transformationSpec)
+                    ) {
+                        Text("Neighbors (${repeater.neighbours.size})")
+                    }
                 }
                 items(repeater.neighbours.take(8)) { n ->
-                    Card(onClick = {}, modifier = Modifier.fillMaxWidth()) {
-                        Text(
-                            "${n.name} · ${n.snrDb}dB · ${n.heardSecondsAgo}s",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace
-                        )
+                    Card(
+                        onClick = {},
+                        colors = CardDefaults.cardColors(containerColor = WatchColors.Surface),
+                        transformation = SurfaceTransformation(transformationSpec),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .transformedHeight(this, transformationSpec)
+                    ) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(n.name, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                            Text(
+                                "${n.snrDb}dB · ${n.heardSecondsAgo}s",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = WatchColors.Cyan
+                            )
+                        }
                     }
                 }
             }
 
             if (repeater.lastCliOutput.isNotBlank()) {
                 item {
-                    Card(onClick = {}, modifier = Modifier.fillMaxWidth()) {
+                    ListSubHeader(
+                        transformation = SurfaceTransformation(transformationSpec),
+                        modifier = Modifier.transformedHeight(this, transformationSpec)
+                    ) {
+                        Text("CLI Output")
+                    }
+                }
+                item {
+                    Card(
+                        onClick = {},
+                        colors = CardDefaults.cardColors(containerColor = WatchColors.Surface),
+                        transformation = SurfaceTransformation(transformationSpec),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .transformedHeight(this, transformationSpec)
+                    ) {
                         Text(
                             repeater.lastCliOutput,
                             style = MaterialTheme.typography.labelSmall,
@@ -1099,8 +1598,17 @@ fun WatchRepeaterDetailScreen(
 }
 
 @Composable
+private fun StatTile(label: String, value: String, valueColor: Color) {
+    Column {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = WatchColors.TextSecondary, fontSize = 9.sp)
+        Text(value, fontWeight = FontWeight.Bold, color = valueColor, fontFamily = FontFamily.Monospace)
+    }
+}
+
+@Composable
 fun WatchRadioControlScreen(snapshot: RelaySnapshot, repo: WatchRepository) {
     val listState = rememberTransformingLazyColumnState()
+    val transformationSpec = rememberTransformationSpec()
     val dev = snapshot.device
 
     ScreenScaffold(scrollState = listState) { contentPadding ->
@@ -1110,41 +1618,85 @@ fun WatchRadioControlScreen(snapshot: RelaySnapshot, repo: WatchRepository) {
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             item {
-                Card(onClick = {}, modifier = Modifier.fillMaxWidth()) {
-                    Column {
-                        Text("MeshCore Radio", fontWeight = FontWeight.Bold, color = WatchColors.Emerald)
+                ListHeader(
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier.transformedHeight(this, transformationSpec)
+                ) {
+                    Text("Radio Controls")
+                }
+            }
+            item {
+                Card(
+                    onClick = {},
+                    colors = CardDefaults.cardColors(containerColor = WatchColors.Surface),
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(dev.firmwareModel.ifBlank { dev.deviceName }, fontWeight = FontWeight.Bold, color = WatchColors.Emerald)
                         Text(
-                            "${dev.firmwareModel.ifBlank { dev.deviceName }} · TX ${dev.txPowerDbm} dBm",
+                            if (dev.hasBattery && dev.batteryPercent >= 0) {
+                                "Battery ${dev.batteryPercent}% (${dev.batteryMv}mV) · TX ${dev.txPowerDbm}dBm"
+                            } else {
+                                "External Power · TX ${dev.txPowerDbm}dBm"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = WatchColors.TextSecondary
                         )
                         if (dev.radioFreqMhz > 0) {
                             Text(
-                                "${"%.3f".format(dev.radioFreqMhz)}MHz SF${dev.radioSf}",
+                                "${"%.3f".format(dev.radioFreqMhz)}MHz · SF${dev.radioSf}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = WatchColors.Cyan
+                                color = WatchColors.Cyan,
+                                fontFamily = FontFamily.Monospace
                             )
                         }
                     }
                 }
             }
             item {
-                Button(onClick = { repo.sendAdvert(flood = false) }, modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = { repo.sendAdvert(flood = false) },
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
+                ) {
                     Text("Zero-Hop Advert")
                 }
             }
             item {
-                FilledTonalButton(onClick = { repo.sendAdvert(flood = true) }, modifier = Modifier.fillMaxWidth()) {
+                FilledTonalButton(
+                    onClick = { repo.sendAdvert(flood = true) },
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
+                ) {
                     Text("Flood Advert")
                 }
             }
             item {
-                OutlinedButton(onClick = { repo.reconnectBle() }, modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = { repo.reconnectBle() },
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
+                ) {
                     Text("Reconnect Phone BLE")
                 }
             }
             item {
-                OutlinedButton(onClick = { repo.requestSyncNow() }, modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = { repo.requestSyncNow() },
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
+                ) {
                     Text("Force Sync")
                 }
             }
@@ -1155,6 +1707,7 @@ fun WatchRadioControlScreen(snapshot: RelaySnapshot, repo: WatchRepository) {
 @Composable
 fun WatchFiltersScreen(snapshot: RelaySnapshot, repo: WatchRepository) {
     val listState = rememberTransformingLazyColumnState()
+    val transformationSpec = rememberTransformationSpec()
     val cfg = snapshot.filters
 
     ScreenScaffold(scrollState = listState) { contentPadding ->
@@ -1164,56 +1717,90 @@ fun WatchFiltersScreen(snapshot: RelaySnapshot, repo: WatchRepository) {
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             item {
-                Text(
-                    "Notification Filters",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.fillMaxWidth(),
-                    textAlign = TextAlign.Center
-                )
+                ListHeader(
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier.transformedHeight(this, transformationSpec)
+                ) {
+                    Text("Notification Filters")
+                }
             }
             item {
                 SwitchButton(
                     checked = cfg.muteAll,
                     onCheckedChange = { repo.updateFilters(cfg.copy(muteAll = it)) },
-                    modifier = Modifier.fillMaxWidth()
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
                 ) { Text("Mute All") }
             }
             item {
                 SwitchButton(
                     checked = cfg.muteDms,
                     onCheckedChange = { repo.updateFilters(cfg.copy(muteDms = it)) },
-                    modifier = Modifier.fillMaxWidth()
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
                 ) { Text("Mute DMs") }
             }
             item {
                 SwitchButton(
                     checked = cfg.muteMentions,
                     onCheckedChange = { repo.updateFilters(cfg.copy(muteMentions = it)) },
-                    modifier = Modifier.fillMaxWidth()
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
                 ) { Text("Mute @Mentions") }
             }
             item {
                 SwitchButton(
                     checked = cfg.muteRooms,
                     onCheckedChange = { repo.updateFilters(cfg.copy(muteRooms = it)) },
-                    modifier = Modifier.fillMaxWidth()
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
                 ) { Text("Mute Rooms") }
             }
             item {
                 SwitchButton(
                     checked = cfg.muteChannels,
                     onCheckedChange = { repo.updateFilters(cfg.copy(muteChannels = it)) },
-                    modifier = Modifier.fillMaxWidth()
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
                 ) { Text("Mute #Channels") }
             }
             item {
                 SwitchButton(
                     checked = cfg.watchOnlyMode,
                     onCheckedChange = { repo.updateFilters(cfg.copy(watchOnlyMode = it)) },
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("Watch-Only (Quiet Phone)") }
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
+                ) { Text("Watch-Only Mode") }
             }
         }
     }
+}
+
+private fun formatShortAge(timestampSec: Long): String {
+    if (timestampSec <= 0L) return ""
+    val nowSec = System.currentTimeMillis() / 1000L
+    val diff = (nowSec - timestampSec).coerceAtLeast(0L)
+    return when {
+        diff < 60L -> "now"
+        diff < 3600L -> "${diff / 60L}m"
+        diff < 86400L -> "${diff / 3600L}h"
+        else -> "${diff / 86400L}d"
+    }
+}
+
+private fun formatClockTime(timestampSec: Long): String {
+    if (timestampSec <= 0L) return ""
+    return SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(timestampSec * 1000L))
 }
