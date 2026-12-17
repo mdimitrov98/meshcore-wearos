@@ -14,6 +14,7 @@ import com.meshcore.relay.model.MeshContact
 import com.meshcore.relay.model.MeshMessage
 import com.meshcore.relay.model.NodeType
 import com.meshcore.relay.model.NotificationFilterConfig
+import com.meshcore.relay.model.OffloadSettings
 import com.meshcore.relay.model.PairedDeviceConfig
 import com.meshcore.relay.model.RelaySnapshot
 import com.meshcore.relay.model.RepeaterNeighbour
@@ -51,6 +52,10 @@ class RelayRepository private constructor(private val context: Context) {
         val AUTO_START = booleanPreferencesKey("auto_start")
         val SNAPSHOT_JSON = stringPreferencesKey("snapshot_json")
         val FILTERS_JSON = stringPreferencesKey("filters_json")
+        val OFFLOAD_SETTINGS_JSON = stringPreferencesKey("offload_settings_json")
+        val ARCHIVED_MESSAGES_JSON = stringPreferencesKey("archived_messages_json")
+        val OFFLOADED_CONTACTS_JSON = stringPreferencesKey("offloaded_contacts_json")
+        val FAVORITE_CONTACTS_JSON = stringPreferencesKey("favorite_contacts_json")
         val PINNED_REPEATER = stringPreferencesKey("pinned_repeater")
     }
 
@@ -87,6 +92,12 @@ class RelayRepository private constructor(private val context: Context) {
     private val _logs = MutableStateFlow<List<String>>(emptyList())
     val logs: StateFlow<List<String>> = _logs.asStateFlow()
 
+    private val _archivedMessages = MutableStateFlow<List<MeshMessage>>(emptyList())
+    val archivedMessages: StateFlow<List<MeshMessage>> = _archivedMessages.asStateFlow()
+
+    private val _offloadedContacts = MutableStateFlow<List<MeshContact>>(emptyList())
+    val offloadedContacts: StateFlow<List<MeshContact>> = _offloadedContacts.asStateFlow()
+
     @Volatile
     private var loaded = false
 
@@ -99,6 +110,18 @@ class RelayRepository private constructor(private val context: Context) {
         val filters = prefs[PrefKeys.FILTERS_JSON]?.let {
             runCatching { json.decodeFromString<NotificationFilterConfig>(it) }.getOrNull()
         } ?: NotificationFilterConfig()
+        val offloadSettings = prefs[PrefKeys.OFFLOAD_SETTINGS_JSON]?.let {
+            runCatching { json.decodeFromString<OffloadSettings>(it) }.getOrNull()
+        } ?: OffloadSettings()
+        val archivedMsgs = prefs[PrefKeys.ARCHIVED_MESSAGES_JSON]?.let {
+            runCatching { json.decodeFromString<List<MeshMessage>>(it) }.getOrNull()
+        } ?: emptyList()
+        val offloadedNodes = prefs[PrefKeys.OFFLOADED_CONTACTS_JSON]?.let {
+            runCatching { json.decodeFromString<List<MeshContact>>(it) }.getOrNull()
+        } ?: emptyList()
+        val favKeys = prefs[PrefKeys.FAVORITE_CONTACTS_JSON]?.let {
+            runCatching { json.decodeFromString<Set<String>>(it) }.getOrNull()
+        } ?: emptySet()
         val pinned = prefs[PrefKeys.PINNED_REPEATER]
         val pairedList = prefs[PrefKeys.PAIRED_DEVICES_JSON]?.let {
             runCatching { json.decodeFromString<List<PairedDeviceConfig>>(it) }.getOrNull()
@@ -116,6 +139,8 @@ class RelayRepository private constructor(private val context: Context) {
         _pairedAddress.value = addr
         _pairedName.value = name
         _autoStartEnabled.value = autoStart
+        _archivedMessages.value = archivedMsgs
+        _offloadedContacts.value = offloadedNodes
 
         if (cachedSnapshot != null) {
             _snapshot.value = cachedSnapshot.copy(
@@ -124,10 +149,15 @@ class RelayRepository private constructor(private val context: Context) {
                     bleConnecting = false,
                     deviceAddress = addr.ifBlank { cachedSnapshot.device.deviceAddress },
                     deviceName = name.ifBlank { cachedSnapshot.device.deviceName },
-                    hasBattery = activeConfig?.hasBattery ?: cachedSnapshot.device.hasBattery
+                    hasBattery = activeConfig?.hasBattery ?: cachedSnapshot.device.hasBattery,
+                    deviceContactCount = cachedSnapshot.contacts.size
                 ),
                 pairedDevices = pairedList,
                 filters = filters,
+                offloadSettings = offloadSettings,
+                favoriteContactKeys = favKeys,
+                archivedMessagesCount = archivedMsgs.size,
+                offloadedContactsCount = offloadedNodes.size,
                 pinnedRepeaterKey = pinned ?: cachedSnapshot.pinnedRepeaterKey,
                 repeaters = cachedSnapshot.repeaters.map { r ->
                     r.copy(
@@ -147,6 +177,10 @@ class RelayRepository private constructor(private val context: Context) {
                 ),
                 pairedDevices = pairedList,
                 filters = filters,
+                offloadSettings = offloadSettings,
+                favoriteContactKeys = favKeys,
+                archivedMessagesCount = archivedMsgs.size,
+                offloadedContactsCount = offloadedNodes.size,
                 pinnedRepeaterKey = pinned
             )
         }
@@ -271,31 +305,61 @@ class RelayRepository private constructor(private val context: Context) {
     }
 
     fun setContacts(contacts: List<MeshContact>) {
+        val favKeys = _snapshot.value.favoriteContactKeys.map { it.lowercase() }.toSet()
         val enriched = contacts.map { contact ->
-            contact.copy(hasSavedPassword = getRepeaterPassword(contact.publicKeyHex).isNotBlank())
+            val isFav = contact.isFavorite || contact.publicKeyHex.lowercase() in favKeys
+            contact.copy(
+                hasSavedPassword = getRepeaterPassword(contact.publicKeyHex).isNotBlank(),
+                isFavorite = isFav,
+                isOffloaded = false
+            )
         }
+        val activeKeys = enriched.map { it.publicKeyHex.lowercase() }.toSet()
+        val remainingOffloaded = _offloadedContacts.value.filterNot {
+            it.publicKeyHex.lowercase() in activeKeys
+        }
+        if (remainingOffloaded.size != _offloadedContacts.value.size) {
+            _offloadedContacts.value = remainingOffloaded
+            persistOffloadedContactsAsync(remainingOffloaded)
+        }
+
         _snapshot.update { snap ->
-            val existingRepeaters = snap.repeaters.associateBy { it.publicKeyHex }
+            val existingRepeaters = snap.repeaters.associateBy { it.publicKeyHex.lowercase() }
             val pinnedKey = snap.pinnedRepeaterKey
-            val mergedRepeaters = enriched.filter { it.nodeType == NodeType.REPEATER }.map { r ->
+            val allKnownRepeaters = (enriched + remainingOffloaded.map { it.copy(isOffloaded = true) })
+                .filter { it.nodeType == NodeType.REPEATER }
+                .distinctBy { it.publicKeyHex.lowercase() }
+
+            val mergedRepeaters = allKnownRepeaters.map { r ->
                 val hasPwd = getRepeaterPassword(r.publicKeyHex).isNotBlank()
                 val loggedBefore = hasRepeaterLoggedInBefore(r.publicKeyHex)
-                existingRepeaters[r.publicKeyHex]?.copy(
+                val prev = existingRepeaters[r.publicKeyHex.lowercase()]
+                val isFav = r.isFavorite || r.publicKeyHex.lowercase() in favKeys
+                prev?.copy(
                     name = r.name.ifBlank { r.prefixHex },
-                    isPinned = r.publicKeyHex == pinnedKey,
+                    isPinned = r.publicKeyHex.equals(pinnedKey, ignoreCase = true),
+                    isFavorite = isFav,
+                    isOffloaded = r.isOffloaded,
                     lastAdvertSec = r.lastAdvertSec,
                     hasSavedPassword = hasPwd,
-                    hasLoggedInBefore = loggedBefore || existingRepeaters[r.publicKeyHex]?.hasLoggedInBefore == true
+                    hasLoggedInBefore = loggedBefore || prev.hasLoggedInBefore
                 ) ?: RepeaterState(
                     publicKeyHex = r.publicKeyHex,
                     name = r.name.ifBlank { r.prefixHex },
                     hasSavedPassword = hasPwd,
                     hasLoggedInBefore = loggedBefore,
-                    isPinned = r.publicKeyHex == pinnedKey,
+                    isPinned = r.publicKeyHex.equals(pinnedKey, ignoreCase = true),
+                    isFavorite = isFav,
+                    isOffloaded = r.isOffloaded,
                     lastAdvertSec = r.lastAdvertSec
                 )
             }
-            snap.copy(contacts = enriched, repeaters = mergedRepeaters)
+            snap.copy(
+                contacts = enriched,
+                repeaters = mergedRepeaters,
+                offloadedContactsCount = remainingOffloaded.size,
+                device = snap.device.copy(deviceContactCount = enriched.size)
+            )
         }
         persistSnapshotAsync()
     }
@@ -307,18 +371,201 @@ class RelayRepository private constructor(private val context: Context) {
 
     fun addOrUpdateMessage(msg: MeshMessage): Boolean {
         var added = false
+        var offloadedOverflow: List<MeshMessage> = emptyList()
         _snapshot.update { snap ->
-            if (snap.messages.any { it.id == msg.id }) {
+            if (snap.messages.any { it.id == msg.id } || _archivedMessages.value.any { it.id == msg.id }) {
                 return@update snap
             }
             added = true
-            val updated = (listOf(msg) + snap.messages)
+            val sorted = (listOf(msg) + snap.messages)
                 .sortedByDescending { it.timestampSec }
-                .take(200)
-            snap.copy(messages = updated).recalculateUnread()
+            val active = sorted.take(200)
+            if (sorted.size > 200 && snap.offloadSettings.autoOffloadMessages) {
+                offloadedOverflow = sorted.drop(200)
+            }
+            val nextArchiveCount = if (offloadedOverflow.isNotEmpty()) {
+                (_archivedMessages.value.size + offloadedOverflow.size).coerceAtMost(5000)
+            } else {
+                _archivedMessages.value.size
+            }
+            snap.copy(
+                messages = active,
+                archivedMessagesCount = nextArchiveCount
+            ).recalculateUnread()
+        }
+        if (offloadedOverflow.isNotEmpty()) {
+            val merged = (offloadedOverflow + _archivedMessages.value)
+                .distinctBy { it.id }
+                .sortedByDescending { it.timestampSec }
+                .take(5000)
+            _archivedMessages.value = merged
+            _snapshot.update { it.copy(archivedMessagesCount = merged.size) }
+            persistArchivedMessagesAsync(merged)
         }
         if (added) persistSnapshotAsync()
         return added
+    }
+
+    fun getAllMessagesForConversation(conversationId: String): List<MeshMessage> {
+        val active = _snapshot.value.messages.filter { it.conversationId == conversationId }
+        val archived = _archivedMessages.value.filter { it.conversationId == conversationId }
+        return (active + archived).distinctBy { it.id }.sortedBy { it.timestampSec }
+    }
+
+    fun updateOffloadSettings(settings: OffloadSettings) {
+        _snapshot.update { it.copy(offloadSettings = settings) }
+        scope.launch {
+            context.relayDataStore.edit {
+                it[PrefKeys.OFFLOAD_SETTINGS_JSON] = json.encodeToString(settings)
+            }
+        }
+        persistSnapshotAsync()
+    }
+
+    fun archiveOffloadedContacts(removedContacts: List<MeshContact>) {
+        if (removedContacts.isEmpty()) return
+        val nowMs = System.currentTimeMillis()
+        val stamped = removedContacts.map { it.copy(offloadedAtMs = nowMs, isOffloaded = true) }
+        val removedKeys = removedContacts.map { it.publicKeyHex.lowercase() }.toSet()
+        val mergedOffloaded = (stamped + _offloadedContacts.value)
+            .distinctBy { it.publicKeyHex.lowercase() }
+            .take(2000)
+        _offloadedContacts.value = mergedOffloaded
+        persistOffloadedContactsAsync(mergedOffloaded)
+
+        _snapshot.update { snap ->
+            val remaining = snap.contacts.filterNot { it.publicKeyHex.lowercase() in removedKeys }
+            val updatedRepeaters = snap.repeaters.map { r ->
+                if (r.publicKeyHex.lowercase() in removedKeys) r.copy(isOffloaded = true) else r
+            }
+            snap.copy(
+                contacts = remaining,
+                repeaters = updatedRepeaters,
+                offloadedContactsCount = mergedOffloaded.size,
+                device = snap.device.copy(deviceContactCount = remaining.size)
+            )
+        }
+        persistSnapshotAsync()
+    }
+
+    fun promoteRestoredContact(contact: MeshContact) {
+        val keyLower = contact.publicKeyHex.lowercase()
+        val updatedOffloaded = _offloadedContacts.value.filterNot {
+            it.publicKeyHex.equals(contact.publicKeyHex, ignoreCase = true)
+        }
+        _offloadedContacts.value = updatedOffloaded
+        persistOffloadedContactsAsync(updatedOffloaded)
+
+        val restored = contact.copy(
+            isOffloaded = false,
+            offloadedAtMs = 0L,
+            hasSavedPassword = getRepeaterPassword(contact.publicKeyHex).isNotBlank()
+        )
+        _snapshot.update { snap ->
+            val nextContacts = (listOf(restored) + snap.contacts.filterNot {
+                it.publicKeyHex.lowercase() == keyLower
+            })
+            val nextRepeaters = snap.repeaters.map { r ->
+                if (r.publicKeyHex.lowercase() == keyLower) r.copy(isOffloaded = false) else r
+            }
+            snap.copy(
+                contacts = nextContacts,
+                repeaters = nextRepeaters,
+                offloadedContactsCount = updatedOffloaded.size,
+                device = snap.device.copy(deviceContactCount = nextContacts.size)
+            )
+        }
+        persistSnapshotAsync()
+    }
+
+    fun removeOffloadedContact(publicKeyHex: String) {
+        val updated = _offloadedContacts.value.filterNot { it.publicKeyHex.equals(publicKeyHex, ignoreCase = true) }
+        _offloadedContacts.value = updated
+        persistOffloadedContactsAsync(updated)
+        _snapshot.update { it.copy(offloadedContactsCount = updated.size) }
+        persistSnapshotAsync()
+    }
+
+    fun clearOffloadedContacts() {
+        _offloadedContacts.value = emptyList()
+        persistOffloadedContactsAsync(emptyList())
+        _snapshot.update { it.copy(offloadedContactsCount = 0) }
+        persistSnapshotAsync()
+    }
+
+    fun clearArchivedMessages() {
+        _archivedMessages.value = emptyList()
+        persistArchivedMessagesAsync(emptyList())
+        _snapshot.update { it.copy(archivedMessagesCount = 0) }
+        persistSnapshotAsync()
+    }
+
+    fun toggleFavoriteContact(publicKeyHex: String): Boolean {
+        val keyLower = publicKeyHex.lowercase()
+        var nowFav = false
+        _snapshot.update { snap ->
+            val next = snap.favoriteContactKeys.toMutableSet()
+            val existing = next.firstOrNull { it.equals(publicKeyHex, ignoreCase = true) }
+            if (existing != null) {
+                next.remove(existing)
+                nowFav = false
+            } else {
+                next.add(keyLower)
+                nowFav = true
+            }
+            val updatedContacts = snap.contacts.map { c ->
+                if (c.publicKeyHex.equals(publicKeyHex, ignoreCase = true)) {
+                    val newFlags = if (nowFav) (c.flags or 0x01) else (c.flags and 0x01.inv())
+                    c.copy(flags = newFlags, isFavorite = nowFav)
+                } else c
+            }
+            val updatedRepeaters = snap.repeaters.map { r ->
+                if (r.publicKeyHex.equals(publicKeyHex, ignoreCase = true)) {
+                    r.copy(isFavorite = nowFav)
+                } else r
+            }
+            snap.copy(
+                favoriteContactKeys = next,
+                contacts = updatedContacts,
+                repeaters = updatedRepeaters
+            )
+        }
+        val nextOffloaded = _offloadedContacts.value.map { c ->
+            if (c.publicKeyHex.equals(publicKeyHex, ignoreCase = true)) {
+                val newFlags = if (nowFav) (c.flags or 0x01) else (c.flags and 0x01.inv())
+                c.copy(flags = newFlags, isFavorite = nowFav)
+            } else c
+        }
+        _offloadedContacts.value = nextOffloaded
+        persistOffloadedContactsAsync(nextOffloaded)
+        val favs = _snapshot.value.favoriteContactKeys
+        scope.launch {
+            context.relayDataStore.edit {
+                it[PrefKeys.FAVORITE_CONTACTS_JSON] = json.encodeToString(favs)
+            }
+        }
+        persistSnapshotAsync()
+        return nowFav
+    }
+
+    private fun persistArchivedMessagesAsync(list: List<MeshMessage>) {
+        scope.launch {
+            runCatching {
+                context.relayDataStore.edit {
+                    it[PrefKeys.ARCHIVED_MESSAGES_JSON] = json.encodeToString(list)
+                }
+            }
+        }
+    }
+
+    private fun persistOffloadedContactsAsync(list: List<MeshContact>) {
+        scope.launch {
+            runCatching {
+                context.relayDataStore.edit {
+                    it[PrefKeys.OFFLOADED_CONTACTS_JSON] = json.encodeToString(list)
+                }
+            }
+        }
     }
 
     fun markMessageAcked(ackCrc: Long) {
@@ -514,12 +761,16 @@ class RelayRepository private constructor(private val context: Context) {
     fun resolveContactName(prefixHex: String): String {
         val match = _snapshot.value.contacts.firstOrNull {
             it.publicKeyHex.startsWith(prefixHex, ignoreCase = true)
+        } ?: _offloadedContacts.value.firstOrNull {
+            it.publicKeyHex.startsWith(prefixHex, ignoreCase = true)
         }
         return match?.name?.ifBlank { prefixHex.take(8) } ?: prefixHex.take(8)
     }
 
     fun resolveContactByPrefix(prefixHex: String): MeshContact? =
         _snapshot.value.contacts.firstOrNull {
+            it.publicKeyHex.startsWith(prefixHex, ignoreCase = true)
+        } ?: _offloadedContacts.value.firstOrNull {
             it.publicKeyHex.startsWith(prefixHex, ignoreCase = true)
         }
 

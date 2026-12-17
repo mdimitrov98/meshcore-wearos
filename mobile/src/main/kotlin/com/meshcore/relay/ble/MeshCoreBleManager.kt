@@ -20,6 +20,7 @@ import com.meshcore.relay.model.ConversationType
 import com.meshcore.relay.model.MeshChannel
 import com.meshcore.relay.model.MeshContact
 import com.meshcore.relay.model.MeshMessage
+import com.meshcore.relay.model.NodeOffloadPlanner
 import com.meshcore.relay.model.NodeType
 import com.meshcore.relay.model.RepeaterNeighbour
 import com.meshcore.relay.notify.NotificationFilterEngine
@@ -42,6 +43,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class ScannedMeshDevice(
     val name: String,
@@ -77,6 +79,7 @@ class MeshCoreBleManager(
     private var userPaused = false
     private var reconnectJob: Job? = null
     private var keepaliveJob: Job? = null
+    private var disconnectAlertJob: Job? = null
     private var scanJob: Job? = null
     private var activeScanCallback: ScanCallback? = null
 
@@ -85,6 +88,10 @@ class MeshCoreBleManager(
 
     private val _isScanning = MutableStateFlow(false)
     val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
+
+    private val offloadInProgress = AtomicBoolean(false)
+    private val _offloadProgress = MutableStateFlow<String?>(null)
+    val offloadProgress: StateFlow<String?> = _offloadProgress.asStateFlow()
 
     @SuppressLint("MissingPermission")
     fun startScan(durationMs: Long = 10_000L) {
@@ -170,6 +177,8 @@ class MeshCoreBleManager(
         userPaused = true
         reconnectJob?.cancel()
         keepaliveJob?.cancel()
+        disconnectAlertJob?.cancel()
+        disconnectAlertJob = null
         disconnectInternal(notifyAlert = false)
         repo.log("Relay paused by user (BLE disconnected)")
         onStateChangedForWatch(true)
@@ -192,13 +201,37 @@ class MeshCoreBleManager(
         repo.updateDevice {
             it.copy(bleConnected = false, bleConnecting = false)
         }
-        if (notifyAlert && wasConnected) {
+        if (notifyAlert && wasConnected && !userPaused) {
+            scheduleDisconnectAlertIfEnabled()
+        }
+        onStateChangedForWatch(false)
+    }
+
+    private fun scheduleDisconnectAlertIfEnabled() {
+        val filters = repo.snapshot.value.filters
+        if (filters.muteDisconnectAlerts) return
+        val delaySec = filters.disconnectAlertDelaySeconds.coerceAtLeast(0)
+        disconnectAlertJob?.cancel()
+        if (delaySec == 0) {
             onConnectionAlertForWatch(
                 "MeshCore Disconnected",
                 "Radio link lost — auto-reconnecting..."
             )
+            return
         }
-        onStateChangedForWatch(false)
+        disconnectAlertJob = scope.launch {
+            delay(delaySec * 1000L)
+            if (!userPaused && !repo.snapshot.value.device.bleConnected && !repo.snapshot.value.filters.muteDisconnectAlerts) {
+                val label = when {
+                    delaySec >= 60 && delaySec % 60 == 0 -> "${delaySec / 60}m"
+                    else -> "${delaySec}s"
+                }
+                onConnectionAlertForWatch(
+                    "MeshCore Disconnected",
+                    "Radio offline for $label — auto-reconnecting..."
+                )
+            }
+        }
     }
 
     private fun scheduleReconnect(reason: String) {
@@ -308,6 +341,8 @@ class MeshCoreBleManager(
     }
 
     private fun onTransportReady() {
+        disconnectAlertJob?.cancel()
+        disconnectAlertJob = null
         repo.updateDevice {
             it.copy(bleConnected = true, bleConnecting = false, lastError = null, lastUpdatedMs = System.currentTimeMillis())
         }
@@ -385,7 +420,7 @@ class MeshCoreBleManager(
 
     suspend fun drainQueuedMessages() {
         var safety = 0
-        while (safety++ < 50) {
+        while (safety++ < 500) {
             val resp = sendCommandAndAwait(MeshCoreCodec.buildSyncNextMessage(), timeoutMs = 3000L) {
                 it is MeshCoreFrame.ContactMsgRecv ||
                     it is MeshCoreFrame.ChannelMsgRecv ||
@@ -398,11 +433,179 @@ class MeshCoreBleManager(
         }
     }
 
-    suspend fun sendDirectMessage(contactPubKeyHex: String, text: String): Boolean {
-        val pubBytes = runCatching { MeshCoreCodec.hexToBytes(contactPubKeyHex) }.getOrNull() ?: return false
-        val contact = repo.snapshot.value.contacts.firstOrNull {
-            it.publicKeyHex.equals(contactPubKeyHex, ignoreCase = true)
+    suspend fun offloadOldNodes(force: Boolean = false): Int {
+        if (!offloadInProgress.compareAndSet(false, true)) return 0
+        try {
+            val snap = repo.snapshot.value
+            if (!snap.device.bleConnected) return 0
+            val candidates = NodeOffloadPlanner.selectCandidatesToOffload(
+                contacts = snap.contacts,
+                maxContacts = snap.device.maxContacts,
+                thresholdPercent = snap.offloadSettings.nodeOffloadThresholdPercent,
+                appFavoriteKeys = snap.favoriteContactKeys,
+                pinnedRepeaterKey = snap.pinnedRepeaterKey,
+                force = force
+            )
+            if (candidates.isEmpty()) return 0
+
+            var totalRemoved = 0
+            val batchRemoved = mutableListOf<MeshContact>()
+            candidates.forEachIndexed { idx, c ->
+                if (!repo.snapshot.value.device.bleConnected) return@forEachIndexed
+                _offloadProgress.value = "Offloading ${idx + 1} / ${candidates.size}..."
+                val keyBytes = runCatching { MeshCoreCodec.hexToBytes(c.publicKeyHex) }.getOrNull() ?: return@forEachIndexed
+                val resp = sendCommandAndAwait(MeshCoreCodec.buildRemoveContact(keyBytes), timeoutMs = 2500L) {
+                    it is MeshCoreFrame.Ok || it is MeshCoreFrame.Err
+                }
+                if (resp is MeshCoreFrame.Ok) {
+                    totalRemoved++
+                    batchRemoved.add(c)
+                    if (batchRemoved.size >= 20) {
+                        repo.archiveOffloadedContacts(batchRemoved.toList())
+                        batchRemoved.clear()
+                    }
+                }
+            }
+            if (batchRemoved.isNotEmpty()) {
+                repo.archiveOffloadedContacts(batchRemoved.toList())
+                batchRemoved.clear()
+            }
+            if (totalRemoved > 0) {
+                repo.log("Offloaded $totalRemoved nodes to phone (kept favorites)")
+                onStateChangedForWatch(true)
+            }
+            return totalRemoved
+        } finally {
+            _offloadProgress.value = null
+            offloadInProgress.set(false)
         }
+    }
+
+    private suspend fun pushContactFrameToRadio(contact: MeshContact): Boolean {
+        if (!repo.snapshot.value.device.bleConnected) return false
+        val keyBytes = runCatching { MeshCoreCodec.hexToBytes(contact.publicKeyHex) }.getOrNull() ?: return false
+        val pathBytes = runCatching {
+            if (contact.outPathHex.isNotBlank()) MeshCoreCodec.hexToBytes(contact.outPathHex) else ByteArray(64)
+        }.getOrDefault(ByteArray(64))
+        val advType = when (contact.nodeType) {
+            NodeType.CHAT -> MeshCoreConstants.AdvType.CHAT
+            NodeType.REPEATER -> MeshCoreConstants.AdvType.REPEATER
+            NodeType.ROOM -> MeshCoreConstants.AdvType.ROOM
+            NodeType.UNKNOWN -> MeshCoreConstants.AdvType.CHAT
+        }
+        val frame = MeshCoreCodec.buildAddUpdateContact(
+            publicKey = keyBytes,
+            type = advType,
+            flags = contact.flags,
+            outPathLen = contact.outPathLen,
+            outPath = pathBytes,
+            advName = contact.name,
+            lastAdvertSec = contact.lastAdvertSec,
+            lat = contact.lat,
+            lon = contact.lon
+        )
+        val resp = sendCommandAndAwait(frame, timeoutMs = 4000L) {
+            it is MeshCoreFrame.Ok || it is MeshCoreFrame.Err
+        }
+        return resp is MeshCoreFrame.Ok
+    }
+
+    private suspend fun ensureFreeSlotForRestore() {
+        val snap = repo.snapshot.value
+        if (snap.contacts.size < snap.device.maxContacts) return
+        val victim = snap.contacts
+            .filterNot {
+                NodeOffloadPlanner.isProtectedFromPurge(it, snap.favoriteContactKeys, snap.pinnedRepeaterKey)
+            }
+            .minByOrNull { it.lastAdvertSec }
+            ?: return
+        val keyBytes = runCatching { MeshCoreCodec.hexToBytes(victim.publicKeyHex) }.getOrNull() ?: return
+        val resp = sendCommandAndAwait(MeshCoreCodec.buildRemoveContact(keyBytes), timeoutMs = 2500L) {
+            it is MeshCoreFrame.Ok || it is MeshCoreFrame.Err
+        }
+        if (resp is MeshCoreFrame.Ok) {
+            repo.archiveOffloadedContacts(listOf(victim))
+        }
+    }
+
+    /**
+     * Ensures [pubKeyOrPrefixHex] is loaded in the radio's active contact table before
+     * sending messages or repeater commands. If it was offloaded to phone storage,
+     * transparently pushes it back onto the radio (freeing 1 non-favorite slot if needed).
+     */
+    suspend fun ensureContactOnRadio(pubKeyOrPrefixHex: String): MeshContact? {
+        val snap = repo.snapshot.value
+        val onRadio = snap.contacts.firstOrNull {
+            it.publicKeyHex.equals(pubKeyOrPrefixHex, ignoreCase = true) ||
+                it.publicKeyHex.startsWith(pubKeyOrPrefixHex, ignoreCase = true)
+        }
+        if (onRadio != null) return onRadio
+
+        val offloaded = repo.offloadedContacts.value.firstOrNull {
+            it.publicKeyHex.equals(pubKeyOrPrefixHex, ignoreCase = true) ||
+                it.publicKeyHex.startsWith(pubKeyOrPrefixHex, ignoreCase = true)
+        } ?: return null
+
+        if (!snap.device.bleConnected) return offloaded
+        ensureFreeSlotForRestore()
+        if (pushContactFrameToRadio(offloaded)) {
+            repo.promoteRestoredContact(offloaded)
+            repo.log("Loaded offloaded contact ${offloaded.name} onto radio for messaging")
+            onStateChangedForWatch(true)
+        }
+        return offloaded
+    }
+
+    suspend fun restoreOffloadedContact(contact: MeshContact): Boolean {
+        if (!repo.snapshot.value.device.bleConnected) return false
+        ensureFreeSlotForRestore()
+        if (pushContactFrameToRadio(contact)) {
+            repo.promoteRestoredContact(contact)
+            onStateChangedForWatch(true)
+            repo.log("Restored ${contact.name} back to radio")
+            return true
+        }
+        return false
+    }
+
+    suspend fun syncContactFavoriteFlag(contact: MeshContact, favorite: Boolean): Boolean {
+        if (!repo.snapshot.value.device.bleConnected) return false
+        val keyBytes = runCatching { MeshCoreCodec.hexToBytes(contact.publicKeyHex) }.getOrNull() ?: return false
+        val pathBytes = runCatching {
+            if (contact.outPathHex.isNotBlank()) MeshCoreCodec.hexToBytes(contact.outPathHex) else ByteArray(64)
+        }.getOrDefault(ByteArray(64))
+        val advType = when (contact.nodeType) {
+            NodeType.CHAT -> MeshCoreConstants.AdvType.CHAT
+            NodeType.REPEATER -> MeshCoreConstants.AdvType.REPEATER
+            NodeType.ROOM -> MeshCoreConstants.AdvType.ROOM
+            NodeType.UNKNOWN -> MeshCoreConstants.AdvType.CHAT
+        }
+        val newFlags = if (favorite) {
+            contact.flags or MeshCoreConstants.ContactFlags.FAVOURITE
+        } else {
+            contact.flags and MeshCoreConstants.ContactFlags.FAVOURITE.inv()
+        }
+        val frame = MeshCoreCodec.buildAddUpdateContact(
+            publicKey = keyBytes,
+            type = advType,
+            flags = newFlags,
+            outPathLen = contact.outPathLen,
+            outPath = pathBytes,
+            advName = contact.name,
+            lastAdvertSec = contact.lastAdvertSec,
+            lat = contact.lat,
+            lon = contact.lon
+        )
+        val resp = sendCommandAndAwait(frame, timeoutMs = 4000L) {
+            it is MeshCoreFrame.Ok || it is MeshCoreFrame.Err
+        }
+        return resp is MeshCoreFrame.Ok
+    }
+
+    suspend fun sendDirectMessage(contactPubKeyHex: String, text: String): Boolean {
+        val contact = ensureContactOnRadio(contactPubKeyHex)
+        val resolvedPubKey = contact?.publicKeyHex ?: contactPubKeyHex
+        val pubBytes = runCatching { MeshCoreCodec.hexToBytes(resolvedPubKey) }.getOrNull() ?: return false
         val ts = System.currentTimeMillis() / 1000L
         val chunks = chunkMessage(text)
         var allOk = true
@@ -423,7 +626,7 @@ class MeshCoreBleManager(
                 repo.addOrUpdateMessage(
                     MeshMessage(
                         id = "out_${ts}_${chunk.hashCode()}",
-                        conversationId = "dm:${contactPubKeyHex.take(12).lowercase()}",
+                        conversationId = "dm:${resolvedPubKey.take(12).lowercase()}",
                         conversationTitle = title,
                         conversationType = convType,
                         senderName = repo.snapshot.value.device.selfName.ifBlank { "Me" },
@@ -517,6 +720,7 @@ class MeshCoreBleManager(
     }
 
     suspend fun loginRepeater(pubKeyHex: String, passwordOverride: String? = null): Boolean {
+        ensureContactOnRadio(pubKeyHex)
         val pwd = passwordOverride ?: repo.getRepeaterPassword(pubKeyHex)
         if (!passwordOverride.isNullOrBlank()) {
             repo.saveRepeaterPassword(pubKeyHex, passwordOverride)
@@ -537,6 +741,7 @@ class MeshCoreBleManager(
     }
 
     suspend fun requestRepeaterStatus(pubKeyHex: String): Boolean {
+        ensureContactOnRadio(pubKeyHex)
         val keyBytes = runCatching { MeshCoreCodec.hexToBytes(pubKeyHex) }.getOrNull() ?: return false
         startRepeaterWatchdog(pubKeyHex, "Fetching status...")
         val resp = sendCommandAndAwait(MeshCoreCodec.buildSendStatusReq(keyBytes), timeoutMs = 5000L) {
@@ -553,6 +758,7 @@ class MeshCoreBleManager(
     }
 
     suspend fun requestRepeaterNeighbours(pubKeyHex: String): Boolean {
+        ensureContactOnRadio(pubKeyHex)
         val keyBytes = runCatching { MeshCoreCodec.hexToBytes(pubKeyHex) }.getOrNull() ?: return false
         startRepeaterWatchdog(pubKeyHex, "Fetching neighbors...")
         val resp = sendCommandAndAwait(MeshCoreCodec.buildGetNeighboursBinaryReq(keyBytes), timeoutMs = 5000L) {
@@ -570,6 +776,7 @@ class MeshCoreBleManager(
     }
 
     suspend fun sendRepeaterCli(pubKeyHex: String, command: String): Boolean {
+        ensureContactOnRadio(pubKeyHex)
         val keyBytes = runCatching { MeshCoreCodec.hexToBytes(pubKeyHex) }.getOrNull() ?: return false
         startRepeaterWatchdog(pubKeyHex, "Running '$command'...")
         val frame = MeshCoreCodec.buildSendTxtMsg(
@@ -639,6 +846,7 @@ class MeshCoreBleManager(
                     it.copy(
                         firmwareModel = frame.model,
                         firmwareVersion = frame.version.ifBlank { frame.fwBuildDate },
+                        maxContacts = frame.maxContacts.coerceAtLeast(10),
                         maxChannels = frame.maxChannels.coerceIn(1, 32),
                         lastUpdatedMs = System.currentTimeMillis()
                     )
@@ -692,14 +900,18 @@ class MeshCoreBleManager(
             }
             is MeshCoreFrame.Contact -> {
                 val hex = frame.publicKey.toHex()
+                val favs = repo.snapshot.value.favoriteContactKeys
                 pendingContacts.add(
                     MeshContact(
                         publicKeyHex = hex,
                         prefixHex = hex.take(12),
                         nodeType = frame.nodeType,
                         name = frame.advName.ifBlank { hex.take(8) },
+                        flags = frame.flags,
+                        isFavorite = frame.isFavorite || hex in favs,
                         lastAdvertSec = frame.lastAdvertSec,
                         outPathLen = frame.outPathLen,
+                        outPathHex = frame.outPath.toHex(),
                         lat = frame.lat,
                         lon = frame.lon
                     )
@@ -707,7 +919,10 @@ class MeshCoreBleManager(
             }
             is MeshCoreFrame.EndOfContacts -> {
                 repo.setContacts(pendingContacts.toList())
-                repo.log("Synced ${pendingContacts.size} contacts")
+                repo.log("Synced ${pendingContacts.size} contacts (max ${repo.snapshot.value.device.maxContacts})")
+                if (repo.snapshot.value.offloadSettings.autoOffloadNodes) {
+                    scope.launch { offloadOldNodes(force = false) }
+                }
             }
             is MeshCoreFrame.ChannelInfo -> {
                 pendingChannels.add(
@@ -790,6 +1005,19 @@ class MeshCoreBleManager(
                 scope.launch {
                     syncContacts()
                     onStateChangedForWatch(true)
+                }
+            }
+            is MeshCoreFrame.ContactDeletedPush -> {
+                repo.log("Radio evicted oldest contact (${frame.publicKey.toHex().take(8)})")
+                scope.launch {
+                    syncContacts()
+                    onStateChangedForWatch(true)
+                }
+            }
+            is MeshCoreFrame.ContactsFullPush -> {
+                repo.log("Radio contact storage full (${repo.snapshot.value.device.maxContacts})")
+                if (repo.snapshot.value.offloadSettings.autoOffloadNodes) {
+                    scope.launch { offloadOldNodes(force = false) }
                 }
             }
             else -> Unit

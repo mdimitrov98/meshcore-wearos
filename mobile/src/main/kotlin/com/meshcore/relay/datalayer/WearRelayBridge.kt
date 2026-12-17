@@ -125,22 +125,41 @@ class WearRelayBridge(private val context: Context) {
             if (it.conversationId.startsWith("dm:")) it.conversationId.removePrefix("dm:").lowercase() else null
         }.toSet()
 
-        // Keep repeaters, rooms, message contacts, and up to 60 chat contacts so GZIP stays tiny (< 25 KB)
-        val essentialContacts = snapshot.contacts.filter { c ->
-            c.nodeType == NodeType.REPEATER ||
+        // Include both on-radio contacts and phone-offloaded contacts so offloaded DMs/rooms
+        // remain visible and messageable on the watch while keeping radio storage clean.
+        val allKnownContacts = (
+            snapshot.contacts.map { it.copy(isOffloaded = false) } +
+                repo.offloadedContacts.value.map { it.copy(isOffloaded = true) }
+            ).distinctBy { it.publicKeyHex.lowercase() }
+
+        val essentialContacts = allKnownContacts.filter { c ->
+            c.isFavorite ||
+                c.publicKeyHex.lowercase() in snapshot.favoriteContactKeys.map { it.lowercase() }.toSet() ||
                 c.nodeType == NodeType.ROOM ||
                 c.prefixHex.lowercase() in msgPrefixes
         }
-        val extraChats = snapshot.contacts
-            .filter { it.nodeType == NodeType.CHAT && it !in essentialContacts }
+        val extraChats = allKnownContacts
+            .filter { (it.nodeType == NodeType.CHAT || it.nodeType == NodeType.ROOM) && it !in essentialContacts }
+            .sortedByDescending { it.lastAdvertSec }
             .take(60)
 
+        val prioritizedRepeaters = snapshot.repeaters
+            .sortedWith(
+                compareByDescending<com.meshcore.relay.model.RepeaterState> { it.isPinned || it.isFavorite }
+                    .thenByDescending { !it.isOffloaded }
+                    .thenByDescending { it.hasLoggedInBefore || it.hasSavedPassword }
+                    .thenByDescending { it.lastAdvertSec }
+            )
+            .take(80)
+            .map { r -> r.copy(lastCliOutput = r.lastCliOutput.takeLast(400)) }
+
         val compact = snapshot.copy(
-            contacts = (essentialContacts + extraChats).distinctBy { it.publicKeyHex },
+            contacts = (essentialContacts + extraChats)
+                .distinctBy { it.publicKeyHex.lowercase() }
+                .take(120)
+                .map { it.copy(outPathHex = "") },
             messages = recentMsgs,
-            repeaters = snapshot.repeaters.take(80).map { r ->
-                r.copy(lastCliOutput = r.lastCliOutput.takeLast(400))
-            }
+            repeaters = prioritizedRepeaters
         )
         val payloadJson = json.encodeToString(compact)
         return DataCompression.gzip(payloadJson)

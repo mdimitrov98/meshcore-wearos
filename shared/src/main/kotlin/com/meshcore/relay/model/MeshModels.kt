@@ -31,11 +31,16 @@ data class MeshContact(
     val prefixHex: String,
     val nodeType: NodeType,
     val name: String,
+    val flags: Int = 0,
+    val isFavorite: Boolean = false,
     val lastAdvertSec: Long = 0L,
     val outPathLen: Int = -1,
+    val outPathHex: String = "",
     val lat: Double = 0.0,
     val lon: Double = 0.0,
-    val hasSavedPassword: Boolean = false
+    val hasSavedPassword: Boolean = false,
+    val offloadedAtMs: Long = 0L,
+    val isOffloaded: Boolean = false
 )
 
 @Serializable
@@ -76,6 +81,8 @@ data class DeviceStatus(
     val selfPubKeyHex: String = "",
     val firmwareModel: String = "",
     val firmwareVersion: String = "",
+    val maxContacts: Int = 350,
+    val deviceContactCount: Int = 0,
     val maxChannels: Int = 8,
     val batteryMv: Int = 0,
     val batteryPercent: Int = -1,
@@ -111,6 +118,8 @@ data class RepeaterState(
     val hasSavedPassword: Boolean = false,
     val hasLoggedInBefore: Boolean = false,
     val isPinned: Boolean = false,
+    val isFavorite: Boolean = false,
+    val isOffloaded: Boolean = false,
     val lastAdvertSec: Long = 0L,
     val batteryMv: Int = 0,
     val batteryPercent: Int = -1,
@@ -137,6 +146,8 @@ data class NotificationFilterConfig(
     val muteMentions: Boolean = false,
     val muteRooms: Boolean = false,
     val muteChannels: Boolean = false,
+    val muteDisconnectAlerts: Boolean = false,
+    val disconnectAlertDelaySeconds: Int = 0,
     val mutedConversationIds: Set<String> = emptySet(),
     val watchOnlyMode: Boolean = false,
     val cooldownSeconds: Int = 0,
@@ -146,14 +157,25 @@ data class NotificationFilterConfig(
 )
 
 @Serializable
+data class OffloadSettings(
+    val autoOffloadMessages: Boolean = true,
+    val autoOffloadNodes: Boolean = false,
+    val nodeOffloadThresholdPercent: Int = 90
+)
+
+@Serializable
 data class RelaySnapshot(
     val device: DeviceStatus = DeviceStatus(),
     val pairedDevices: List<PairedDeviceConfig> = emptyList(),
     val contacts: List<MeshContact> = emptyList(),
+    val offloadedContactsCount: Int = 0,
+    val archivedMessagesCount: Int = 0,
+    val favoriteContactKeys: Set<String> = emptySet(),
     val channels: List<MeshChannel> = emptyList(),
     val messages: List<MeshMessage> = emptyList(),
     val repeaters: List<RepeaterState> = emptyList(),
     val filters: NotificationFilterConfig = NotificationFilterConfig(),
+    val offloadSettings: OffloadSettings = OffloadSettings(),
     val unreadCount: Int = 0,
     val pinnedRepeaterKey: String? = null
 )

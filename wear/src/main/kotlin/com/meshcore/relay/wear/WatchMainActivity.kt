@@ -1162,11 +1162,11 @@ fun WatchRepeatersScreen(
     val sortedRepeaters = remember(snapshot.repeaters, favOnly, q) {
         snapshot.repeaters
             .filter { r ->
-                (!favOnly || r.isPinned) &&
+                (!favOnly || r.isPinned || r.isFavorite) &&
                     (q.isEmpty() || r.name.lowercase().contains(q) || r.publicKeyHex.lowercase().contains(q))
             }
             .sortedWith(
-                compareByDescending<RepeaterState> { it.isPinned }
+                compareByDescending<RepeaterState> { it.isPinned || it.isFavorite }
                     .thenByDescending { it.isLoggedIn }
                     .thenBy { it.name.lowercase() }
             )
@@ -1260,7 +1260,7 @@ fun WatchRepeatersScreen(
                 Card(
                     onClick = { onSelectRepeater(r.publicKeyHex) },
                     colors = CardDefaults.cardColors(containerColor = WatchColors.Surface),
-                    border = if (r.isPinned) BorderStroke(1.dp, WatchColors.Amber.copy(alpha = 0.65f)) else null,
+                    border = if (r.isPinned || r.isFavorite) BorderStroke(1.dp, WatchColors.Amber.copy(alpha = 0.65f)) else null,
                     transformation = SurfaceTransformation(transformationSpec),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1271,13 +1271,13 @@ fun WatchRepeatersScreen(
                             modifier = Modifier
                                 .size(32.dp)
                                 .clip(CircleShape)
-                                .background((if (r.isPinned) WatchColors.Amber else WatchColors.Cyan).copy(alpha = 0.16f)),
+                                .background((if (r.isPinned || r.isFavorite) WatchColors.Amber else WatchColors.Cyan).copy(alpha = 0.16f)),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                if (r.isPinned) Icons.Rounded.Star else Icons.Rounded.CellTower,
+                                if (r.isPinned || r.isFavorite) Icons.Rounded.Star else Icons.Rounded.CellTower,
                                 contentDescription = null,
-                                tint = if (r.isPinned) WatchColors.Amber else WatchColors.Cyan,
+                                tint = if (r.isPinned || r.isFavorite) WatchColors.Amber else WatchColors.Cyan,
                                 modifier = Modifier.size(16.dp)
                             )
                         }
@@ -1783,6 +1783,26 @@ fun WatchFiltersScreen(snapshot: RelaySnapshot, repo: WatchRepository) {
                         .fillMaxWidth()
                         .transformedHeight(this, transformationSpec)
                 ) { Text("Watch-Only Mode") }
+            }
+            item {
+                val disconnectLabel = if (!cfg.muteDisconnectAlerts && cfg.disconnectAlertDelaySeconds > 0) {
+                    val delayStr = if (cfg.disconnectAlertDelaySeconds >= 60) {
+                        "${cfg.disconnectAlertDelaySeconds / 60}m"
+                    } else {
+                        "${cfg.disconnectAlertDelaySeconds}s"
+                    }
+                    "Mute Disconnect ($delayStr)"
+                } else {
+                    "Mute Disconnect"
+                }
+                SwitchButton(
+                    checked = cfg.muteDisconnectAlerts,
+                    onCheckedChange = { repo.updateFilters(cfg.copy(muteDisconnectAlerts = it)) },
+                    transformation = SurfaceTransformation(transformationSpec),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
+                ) { Text(disconnectLabel) }
             }
         }
     }

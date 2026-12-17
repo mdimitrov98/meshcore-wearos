@@ -19,10 +19,12 @@ object MeshCoreConstants {
         const val SET_DEVICE_TIME = 0x06
         const val SEND_SELF_ADVERT = 0x07
         const val SET_ADVERT_NAME = 0x08
+        const val ADD_UPDATE_CONTACT = 0x09
         const val SYNC_NEXT_MESSAGE = 0x0A
         const val SET_RADIO_PARAMS = 0x0B
         const val SET_TX_POWER = 0x0C
         const val RESET_PATH = 0x0D
+        const val REMOVE_CONTACT = 0x0F
         const val REBOOT = 0x13
         const val GET_BATT_AND_STORAGE = 0x14
         const val DEVICE_QUERY = 0x16
@@ -75,6 +77,12 @@ object MeshCoreConstants {
         const val TELEMETRY_RESPONSE = 0x8B
         const val BINARY_RESPONSE = 0x8C
         const val CONTROL_DATA = 0x8E
+        const val CONTACT_DELETED = 0x8F
+        const val CONTACTS_FULL = 0x90
+    }
+
+    object ContactFlags {
+        const val FAVOURITE = 0x01
     }
 
     object AdvType {

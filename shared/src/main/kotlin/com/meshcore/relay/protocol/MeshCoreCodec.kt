@@ -15,12 +15,14 @@ sealed interface MeshCoreFrame {
         val type: Int,
         val flags: Int,
         val outPathLen: Int,
+        val outPath: ByteArray,
         val advName: String,
         val lastAdvertSec: Long,
         val lat: Double,
         val lon: Double,
         val lastModSec: Long
     ) : MeshCoreFrame {
+        val isFavorite: Boolean get() = (flags and MeshCoreConstants.ContactFlags.FAVOURITE) != 0
         val nodeType: NodeType
             get() = when (type) {
                 MeshCoreConstants.AdvType.CHAT -> NodeType.CHAT
@@ -110,6 +112,8 @@ sealed interface MeshCoreFrame {
     ) : MeshCoreFrame
     data class BinaryResponse(val tag: Long, val payload: ByteArray) : MeshCoreFrame
     data class AdvertPush(val publicKey: ByteArray) : MeshCoreFrame
+    data class ContactDeletedPush(val publicKey: ByteArray) : MeshCoreFrame
+    data object ContactsFullPush : MeshCoreFrame
     data class Unknown(val code: Int, val raw: ByteArray) : MeshCoreFrame
 }
 
@@ -174,6 +178,47 @@ object MeshCoreCodec {
 
     fun buildSetTxPower(txPowerDbm: Int): ByteArray =
         byteArrayOf(MeshCoreConstants.Command.SET_TX_POWER.toByte(), txPowerDbm.toByte())
+
+    fun buildRemoveContact(publicKey: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(MeshCoreConstants.Command.REMOVE_CONTACT)
+        val key32 = ByteArray(32)
+        publicKey.copyInto(key32, endIndex = minOf(32, publicKey.size))
+        out.write(key32)
+        return out.toByteArray()
+    }
+
+    fun buildAddUpdateContact(
+        publicKey: ByteArray,
+        type: Int,
+        flags: Int,
+        outPathLen: Int,
+        outPath: ByteArray,
+        advName: String,
+        lastAdvertSec: Long,
+        lat: Double,
+        lon: Double
+    ): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(MeshCoreConstants.Command.ADD_UPDATE_CONTACT)
+        val key32 = ByteArray(32)
+        publicKey.copyInto(key32, endIndex = minOf(32, publicKey.size))
+        out.write(key32)
+        out.write(type and 0xFF)
+        out.write(flags and 0xFF)
+        out.write(outPathLen and 0xFF)
+        val path64 = ByteArray(64)
+        outPath.copyInto(path64, endIndex = minOf(64, outPath.size))
+        out.write(path64)
+        val name32 = ByteArray(32)
+        val nameBytes = advName.toByteArray(Charsets.UTF_8)
+        nameBytes.copyInto(name32, endIndex = minOf(31, nameBytes.size))
+        out.write(name32)
+        out.writeUInt32LE(lastAdvertSec)
+        out.writeUInt32LE((lat * 1_000_000.0).roundToInt().toLong() and 0xFFFFFFFFL)
+        out.writeUInt32LE((lon * 1_000_000.0).roundToInt().toLong() and 0xFFFFFFFFL)
+        return out.toByteArray()
+    }
 
     fun buildSendTxtMsg(
         txtType: Int,
@@ -274,13 +319,13 @@ object MeshCoreCodec {
                     val type = buf.get().toInt() and 0xFF
                     val flags = buf.get().toInt() and 0xFF
                     val outPathLen = buf.get().toInt()
-                    buf.position(buf.position() + 64) // skip outPath[64]
+                    val outPath = ByteArray(64).also { buf.get(it) }
                     val advName = buf.readCString(32)
                     val lastAdvert = buf.getInt().toUInt().toLong()
                     val lat = buf.getInt() / 1_000_000.0
                     val lon = buf.getInt() / 1_000_000.0
                     val lastMod = if (buf.remaining() >= 4) buf.getInt().toUInt().toLong() else lastAdvert
-                    MeshCoreFrame.Contact(pubKey, type, flags, outPathLen, advName, lastAdvert, lat, lon, lastMod)
+                    MeshCoreFrame.Contact(pubKey, type, flags, outPathLen, outPath, advName, lastAdvert, lat, lon, lastMod)
                 }
                 MeshCoreConstants.Response.END_OF_CONTACTS -> {
                     val lastMod = if (buf.remaining() >= 4) buf.getInt().toUInt().toLong() else 0L
@@ -456,6 +501,11 @@ object MeshCoreCodec {
                     val pubKey = ByteArray(32).also { buf.get(it) }
                     MeshCoreFrame.AdvertPush(pubKey)
                 }
+                MeshCoreConstants.Push.CONTACT_DELETED -> {
+                    val pubKey = ByteArray(32).also { buf.get(it) }
+                    MeshCoreFrame.ContactDeletedPush(pubKey)
+                }
+                MeshCoreConstants.Push.CONTACTS_FULL -> MeshCoreFrame.ContactsFullPush
                 else -> MeshCoreFrame.Unknown(code, frame)
             }
         } catch (_: Exception) {

@@ -123,9 +123,11 @@ import com.meshcore.relay.ble.MeshCoreBleService
 import com.meshcore.relay.ble.ScannedMeshDevice
 import com.meshcore.relay.data.RelayRepository
 import com.meshcore.relay.model.ConversationType
+import com.meshcore.relay.model.MeshContact
 import com.meshcore.relay.model.MeshMessage
 import com.meshcore.relay.model.NodeType
 import com.meshcore.relay.model.NotificationFilterConfig
+import com.meshcore.relay.model.OffloadSettings
 import com.meshcore.relay.model.RelaySnapshot
 import com.meshcore.relay.model.RepeaterState
 import com.meshcore.relay.protocol.MeshCoreConstants
@@ -577,6 +579,15 @@ fun RelayDashboardTab(
                             fontFamily = FontFamily.Monospace
                         )
                     }
+                    if (dev.deviceContactCount > 0 || snapshot.offloadedContactsCount > 0 || snapshot.archivedMessagesCount > 0) {
+                        Spacer(Modifier.height(8.dp))
+                        val memRatio = if (dev.maxContacts > 0) dev.deviceContactCount.toFloat() / dev.maxContacts else 0f
+                        Text(
+                            text = "Radio Nodes: ${dev.deviceContactCount}/${dev.maxContacts} · Offloaded: ${snapshot.offloadedContactsCount} · Archived Msgs: ${snapshot.archivedMessagesCount}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (memRatio >= 0.9f) MeshColors.Amber else MeshColors.TextSecondary
+                        )
+                    }
 
                     Spacer(Modifier.height(14.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
@@ -775,6 +786,8 @@ fun InboxTab(
     service: MeshCoreBleService?
 ) {
     val scope = rememberCoroutineScope()
+    val archivedMsgs by repo.archivedMessages.collectAsState()
+    val offloadedContacts by repo.offloadedContacts.collectAsState()
     var sectionTab by remember { mutableIntStateOf(0) } // 0 = DMs, 1 = Channels, 2 = Rooms
     var unreadOnly by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
@@ -788,13 +801,16 @@ fun InboxTab(
         val lastMessage: MeshMessage?,
         val unread: Int,
         val muted: Boolean,
+        val isFavorite: Boolean = false,
+        val isOffloaded: Boolean = false,
         val targetPubKeyHex: String? = null,
         val channelIdx: Int? = null,
         val searchableText: String = ""
     )
 
-    val allConvs = remember(snapshot) {
+    val allConvs = remember(snapshot, archivedMsgs, offloadedContacts) {
         val map = linkedMapOf<String, ConvSummary>()
+        val favKeysLower = snapshot.favoriteContactKeys.map { it.lowercase() }.toSet()
         snapshot.channels.forEach { ch ->
             val id = "ch:${ch.index}"
             val cleanTitle = if (ch.name.startsWith("#")) ch.name else "#${ch.name}"
@@ -808,9 +824,15 @@ fun InboxTab(
                 channelIdx = ch.index
             )
         }
-        snapshot.contacts.filter { it.nodeType == NodeType.CHAT || it.nodeType == NodeType.ROOM }.forEach { c ->
+        val allKnownContacts = (
+            snapshot.contacts.map { it.copy(isOffloaded = false) } +
+                offloadedContacts.map { it.copy(isOffloaded = true) }
+            ).distinctBy { it.publicKeyHex.lowercase() }
+
+        allKnownContacts.filter { it.nodeType == NodeType.CHAT || it.nodeType == NodeType.ROOM }.forEach { c ->
             val id = "dm:${c.prefixHex.lowercase()}"
             val cType = if (c.nodeType == NodeType.ROOM) ConversationType.ROOM else ConversationType.DM
+            val isFav = c.isFavorite || c.publicKeyHex.lowercase() in favKeysLower
             map[id] = ConvSummary(
                 id = id,
                 title = c.name,
@@ -818,13 +840,19 @@ fun InboxTab(
                 lastMessage = null,
                 unread = 0,
                 muted = id in snapshot.filters.mutedConversationIds,
+                isFavorite = isFav,
+                isOffloaded = c.isOffloaded,
                 targetPubKeyHex = c.publicKeyHex
             )
         }
-        snapshot.messages.groupBy { it.conversationId }.forEach { (convId, msgs) ->
+        val activeIds = snapshot.messages.map { it.id }.toSet()
+        val combinedMsgs = snapshot.messages + archivedMsgs.filter { it.id !in activeIds }
+        val unreadByConv = snapshot.messages.groupBy { it.conversationId }
+            .mapValues { (_, list) -> list.count { !it.isOutgoing && !it.isRead } }
+        combinedMsgs.groupBy { it.conversationId }.forEach { (convId, msgs) ->
             val latest = msgs.maxByOrNull { it.timestampSec }
-            val unread = msgs.count { !it.isOutgoing && !it.isRead }
-            val joinedText = msgs.take(10).joinToString(" ") { "${it.senderName} ${it.text}" }
+            val unread = unreadByConv[convId] ?: 0
+            val joinedText = msgs.sortedByDescending { it.timestampSec }.take(20).joinToString(" ") { "${it.senderName} ${it.text}" }
             val existing = map[convId]
             if (existing != null) {
                 map[convId] = existing.copy(lastMessage = latest, unread = unread, searchableText = joinedText)
@@ -841,6 +869,8 @@ fun InboxTab(
                     lastMessage = latest,
                     unread = unread,
                     muted = convId in snapshot.filters.mutedConversationIds,
+                    isFavorite = convId.startsWith("dm:") &&
+                        snapshot.favoriteContactKeys.any { it.startsWith(convId.removePrefix("dm:"), ignoreCase = true) },
                     targetPubKeyHex = if (convId.startsWith("dm:")) convId.removePrefix("dm:") else null,
                     channelIdx = if (convId.startsWith("ch:")) convId.removePrefix("ch:").toIntOrNull() else null,
                     searchableText = joinedText
@@ -861,9 +891,23 @@ fun InboxTab(
             repo.markConversationRead(activeConv.id)
             service?.wearBridge?.scheduleSnapshotSync(repo.snapshot.value, immediate = true)
         }
-        val thread = snapshot.messages
-            .filter { it.conversationId == activeConv.id }
-            .sortedBy { it.timestampSec }
+        val thread = remember(activeConv.id, snapshot.messages, archivedMsgs) {
+            repo.getAllMessagesForConversation(activeConv.id)
+        }
+        val matchingContact = activeConv.targetPubKeyHex?.let { keyOrPrefix ->
+            snapshot.contacts.firstOrNull {
+                it.publicKeyHex.equals(keyOrPrefix, ignoreCase = true) ||
+                    it.prefixHex.equals(keyOrPrefix, ignoreCase = true)
+            }?.copy(isOffloaded = false) ?: offloadedContacts.firstOrNull {
+                it.publicKeyHex.equals(keyOrPrefix, ignoreCase = true) ||
+                    it.prefixHex.equals(keyOrPrefix, ignoreCase = true)
+            }?.copy(isOffloaded = true)
+        }
+        val activeFullKey = matchingContact?.publicKeyHex ?: activeConv.targetPubKeyHex
+        val isConvFavorite = activeFullKey != null && (
+            matchingContact?.isFavorite == true ||
+                snapshot.favoriteContactKeys.any { it.equals(activeFullKey, ignoreCase = true) }
+            )
 
         Column(Modifier.fillMaxSize().padding(12.dp)) {
             Row(
@@ -872,17 +916,55 @@ fun InboxTab(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 TextButton(onClick = { selectedConvId = null }) { Text("← Back") }
-                Text(activeConv.title, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                IconButton(onClick = {
-                    repo.toggleConversationMute(activeConv.id)
-                    service?.wearBridge?.pushFiltersSync(repo.snapshot.value.filters)
-                    service?.wearBridge?.scheduleSnapshotSync(repo.snapshot.value, immediate = true)
-                }) {
-                    Icon(
-                        if (activeConv.muted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
-                        contentDescription = "Mute conversation",
-                        tint = if (activeConv.muted) MeshColors.Amber else MeshColors.TextSecondary
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        activeConv.title,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
+                    if (matchingContact?.isOffloaded == true) {
+                        Text(
+                            "Saved on Phone · auto-loads when messaged",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MeshColors.Cyan,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (activeFullKey != null) {
+                        IconButton(onClick = {
+                            val newFav = repo.toggleFavoriteContact(activeFullKey)
+                            scope.launch {
+                                if (newFav && matchingContact?.isOffloaded == true) {
+                                    service?.bleManager?.restoreOffloadedContact(matchingContact)
+                                }
+                                if (matchingContact != null) {
+                                    service?.bleManager?.syncContactFavoriteFlag(matchingContact, newFav)
+                                }
+                                service?.wearBridge?.scheduleSnapshotSync(repo.snapshot.value, immediate = true)
+                            }
+                        }) {
+                            Icon(
+                                if (isConvFavorite) Icons.Rounded.Star else Icons.Rounded.StarOutline,
+                                contentDescription = "Protect & Favorite contact",
+                                tint = if (isConvFavorite) MeshColors.Amber else MeshColors.TextSecondary
+                            )
+                        }
+                    }
+                    IconButton(onClick = {
+                        repo.toggleConversationMute(activeConv.id)
+                        service?.wearBridge?.pushFiltersSync(repo.snapshot.value.filters)
+                        service?.wearBridge?.scheduleSnapshotSync(repo.snapshot.value, immediate = true)
+                    }) {
+                        Icon(
+                            if (activeConv.muted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                            contentDescription = "Mute conversation",
+                            tint = if (activeConv.muted) MeshColors.Amber else MeshColors.TextSecondary
+                        )
+                    }
                 }
             }
 
@@ -1047,6 +1129,22 @@ fun InboxTab(
                                 Column(Modifier.weight(1f)) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Text(conv.title, fontWeight = FontWeight.SemiBold)
+                                        if (conv.isFavorite) {
+                                            Spacer(Modifier.width(6.dp))
+                                            Icon(Icons.Rounded.Star, null, modifier = Modifier.size(14.dp), tint = MeshColors.Amber)
+                                        }
+                                        if (conv.isOffloaded) {
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(
+                                                "Phone",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MeshColors.Cyan,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(MeshColors.Cyan.copy(alpha = 0.14f))
+                                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                                            )
+                                        }
                                         if (conv.muted) {
                                             Spacer(Modifier.width(6.dp))
                                             Icon(Icons.Rounded.NotificationsOff, null, modifier = Modifier.size(14.dp), tint = MeshColors.Amber)
@@ -1207,14 +1305,15 @@ fun RepeatersTab(
                 r.publicKeyHex.lowercase().contains(q)
             val matchesFilter = when (filterMode) {
                 RepeaterFilter.ALL -> true
-                RepeaterFilter.FAVORITES -> r.isPinned
+                RepeaterFilter.FAVORITES -> r.isPinned || r.isFavorite
                 RepeaterFilter.LOGGED_IN -> r.isLoggedIn || r.hasLoggedInBefore
             }
             matchesSearch && matchesFilter
         }
         when (sortMode) {
             RepeaterSort.FAVORITES_FIRST -> base.sortedWith(
-                compareByDescending<RepeaterState> { it.isPinned }
+                compareByDescending<RepeaterState> { it.isPinned || it.isFavorite }
+                    .thenByDescending { !it.isOffloaded }
                     .thenByDescending { it.isLoggedIn }
                     .thenBy { it.name.lowercase() }
             )
@@ -1302,7 +1401,7 @@ fun RepeatersTab(
 
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MeshColors.Surface),
-                    border = if (r.isPinned) BorderStroke(1.dp, MeshColors.Amber.copy(alpha = 0.7f)) else null,
+                    border = if (r.isPinned || r.isFavorite) BorderStroke(1.dp, MeshColors.Amber.copy(alpha = 0.7f)) else null,
                     shape = RoundedCornerShape(18.dp)
                 ) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1313,12 +1412,13 @@ fun RepeatersTab(
                         ) {
                             Column(Modifier.weight(1f)) {
                                 Text(r.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                val baseStatus = when {
+                                    r.isLoggedIn -> "Logged in · ${r.publicKeyHex.take(12)}"
+                                    r.hasSavedPassword -> "Saved password · ${r.publicKeyHex.take(12)}"
+                                    else -> "Not configured · ${r.publicKeyHex.take(12)}"
+                                }
                                 Text(
-                                    text = when {
-                                        r.isLoggedIn -> "Logged in · ${r.publicKeyHex.take(12)}"
-                                        r.hasSavedPassword -> "Saved password · ${r.publicKeyHex.take(12)}"
-                                        else -> "Not configured · ${r.publicKeyHex.take(12)}"
-                                    },
+                                    text = if (r.isOffloaded) "$baseStatus · Phone" else baseStatus,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (r.isLoggedIn) MeshColors.Emerald else MeshColors.TextSecondary
                                 )
@@ -1328,14 +1428,31 @@ fun RepeatersTab(
                                     Icon(Icons.Rounded.Edit, contentDescription = "Edit Password", tint = MeshColors.TextSecondary)
                                 }
                             }
+                            val isFavOrPinned = r.isPinned || r.isFavorite
                             IconButton(onClick = {
-                                repo.pinRepeater(r.publicKeyHex)
-                                service?.wearBridge?.scheduleSnapshotSync(repo.snapshot.value, immediate = true)
+                                val newFav = repo.toggleFavoriteContact(r.publicKeyHex)
+                                if (newFav && snapshot.pinnedRepeaterKey == null) {
+                                    repo.pinRepeater(r.publicKeyHex)
+                                } else if (!newFav && r.isPinned) {
+                                    repo.pinRepeater(r.publicKeyHex)
+                                }
+                                val contact = (snapshot.contacts + repo.offloadedContacts.value).firstOrNull {
+                                    it.publicKeyHex.equals(r.publicKeyHex, ignoreCase = true)
+                                }
+                                scope.launch {
+                                    if (newFav && r.isOffloaded && contact != null) {
+                                        service?.bleManager?.restoreOffloadedContact(contact)
+                                    }
+                                    if (contact != null) {
+                                        service?.bleManager?.syncContactFavoriteFlag(contact, newFav)
+                                    }
+                                    service?.wearBridge?.scheduleSnapshotSync(repo.snapshot.value, immediate = true)
+                                }
                             }) {
                                 Icon(
-                                    if (r.isPinned) Icons.Rounded.Star else Icons.Rounded.StarOutline,
-                                    contentDescription = "Favorite / Pin to Watch",
-                                    tint = if (r.isPinned) MeshColors.Amber else MeshColors.TextSecondary
+                                    if (isFavOrPinned) Icons.Rounded.Star else Icons.Rounded.StarOutline,
+                                    contentDescription = "Favorite / Protect Repeater",
+                                    tint = if (isFavOrPinned) MeshColors.Amber else MeshColors.TextSecondary
                                 )
                             }
                         }
@@ -1455,6 +1572,7 @@ fun RepeatersTab(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun OptionsAndFiltersTab(
     snapshot: RelaySnapshot,
@@ -1462,13 +1580,23 @@ fun OptionsAndFiltersTab(
     service: MeshCoreBleService?,
     onConnectDevice: (String, String) -> Unit
 ) {
+    val scope = rememberCoroutineScope()
     val cfg = snapshot.filters
+    val offload = snapshot.offloadSettings
+    val offloadedContacts by repo.offloadedContacts.collectAsState()
     var keywordInput by remember { mutableStateOf("") }
     var quickReplyInput by remember { mutableStateOf("") }
+    var showOffloadedDialog by remember { mutableStateOf(false) }
+    var offloadStatusMsg by remember { mutableStateOf<String?>(null) }
 
     fun updateFilters(newCfg: NotificationFilterConfig) {
         repo.updateFilters(newCfg)
         service?.wearBridge?.pushFiltersSync(repo.snapshot.value.filters)
+        service?.wearBridge?.scheduleSnapshotSync(repo.snapshot.value, immediate = true)
+    }
+
+    fun updateOffload(newOffload: OffloadSettings) {
+        repo.updateOffloadSettings(newOffload)
         service?.wearBridge?.scheduleSnapshotSync(repo.snapshot.value, immediate = true)
     }
 
@@ -1544,6 +1672,134 @@ fun OptionsAndFiltersTab(
                     FilterToggleRow("Mute Rooms", cfg.muteRooms) { updateFilters(cfg.copy(muteRooms = it)) }
                     FilterToggleRow("Mute #Channels", cfg.muteChannels) { updateFilters(cfg.copy(muteChannels = it)) }
                     FilterToggleRow("Watch-Only Alerts (Silent Phone)", cfg.watchOnlyMode) { updateFilters(cfg.copy(watchOnlyMode = it)) }
+                    FilterToggleRow("Mute Radio Disconnected Alerts", cfg.muteDisconnectAlerts) {
+                        updateFilters(cfg.copy(muteDisconnectAlerts = it))
+                    }
+                    if (!cfg.muteDisconnectAlerts) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Notify only if disconnected for:",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MeshColors.TextSecondary
+                        )
+                        val delayOptions = listOf(
+                            0 to "Immediate",
+                            30 to "30s",
+                            60 to "1m",
+                            180 to "3m",
+                            300 to "5m",
+                            600 to "10m"
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            delayOptions.forEach { (sec, label) ->
+                                FilterChip(
+                                    selected = cfg.disconnectAlertDelaySeconds == sec,
+                                    onClick = { updateFilters(cfg.copy(disconnectAlertDelaySeconds = sec)) },
+                                    label = { Text(label) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = MeshColors.Surface), shape = RoundedCornerShape(18.dp)) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Device Memory & Offloading", fontWeight = FontWeight.Bold)
+                    val dev = snapshot.device
+                    val nodeRatio = if (dev.maxContacts > 0) (dev.deviceContactCount.toFloat() / dev.maxContacts).coerceIn(0f, 1f) else 0f
+                    Text(
+                        text = "Radio Nodes: ${dev.deviceContactCount} / ${dev.maxContacts} · Offloaded on Phone: ${offloadedContacts.size} · Archived Messages: ${snapshot.archivedMessagesCount}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (nodeRatio >= 0.9f) MeshColors.Amber else MeshColors.Cyan
+                    )
+                    if (dev.maxContacts > 0) {
+                        LinearProgressIndicator(
+                            progress = { nodeRatio },
+                            modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+                            color = if (nodeRatio >= 0.9f) MeshColors.Amber else MeshColors.Emerald,
+                            trackColor = MeshColors.SurfaceElevated
+                        )
+                    }
+                    FilterToggleRow("Auto-Offload Messages (> 200)", offload.autoOffloadMessages) {
+                        updateOffload(offload.copy(autoOffloadMessages = it))
+                    }
+                    FilterToggleRow("Auto-Offload Old Nodes to Phone", offload.autoOffloadNodes) {
+                        updateOffload(offload.copy(autoOffloadNodes = it))
+                    }
+                    Text(
+                        text = "Moves non-favorited nodes from radio flash to phone storage so the radio can discover new nodes. Contacts stay visible and messageable in Inbox; only ★ Favorited contacts and repeaters stay on the radio.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MeshColors.TextSecondary
+                    )
+                    if (offload.autoOffloadNodes) {
+                        Text(
+                            "Trigger auto-offload when radio reaches:",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MeshColors.TextSecondary
+                        )
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(80, 90, 95).forEach { pct ->
+                                FilterChip(
+                                    selected = offload.nodeOffloadThresholdPercent == pct,
+                                    onClick = { updateOffload(offload.copy(nodeOffloadThresholdPercent = pct)) },
+                                    label = { Text("$pct%") }
+                                )
+                            }
+                        }
+                    }
+                    val liveProgress = service?.bleManager?.offloadProgress?.collectAsState()?.value
+                    if (liveProgress != null) {
+                        Text(liveProgress, style = MaterialTheme.typography.labelSmall, color = MeshColors.Amber)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                scope.launch {
+                                    offloadStatusMsg = "Offloading non-favorite nodes..."
+                                    val removed = service?.bleManager?.offloadOldNodes(force = true) ?: 0
+                                    offloadStatusMsg = if (removed > 0) {
+                                        "Offloaded $removed node(s) to phone (kept favorites)."
+                                    } else {
+                                        "No non-favorite nodes left to offload."
+                                    }
+                                    service?.wearBridge?.scheduleSnapshotSync(repo.snapshot.value, immediate = true)
+                                }
+                            },
+                            enabled = dev.bleConnected && liveProgress == null,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Offload Non-Favorites")
+                        }
+                        OutlinedButton(
+                            onClick = { showOffloadedDialog = true },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Saved (${offloadedContacts.size})")
+                        }
+                    }
+                    offloadStatusMsg?.let { msg ->
+                        Text(msg, style = MaterialTheme.typography.labelSmall, color = MeshColors.Emerald)
+                    }
+                    if (snapshot.archivedMessagesCount > 0) {
+                        TextButton(
+                            onClick = {
+                                repo.clearArchivedMessages()
+                                service?.wearBridge?.scheduleSnapshotSync(repo.snapshot.value, immediate = true)
+                            },
+                            colors = ButtonDefaults.textButtonColors(contentColor = MeshColors.Rose)
+                        ) {
+                            Text("Clear ${snapshot.archivedMessagesCount} Archived Messages")
+                        }
+                    }
                 }
             }
         }
@@ -1627,6 +1883,104 @@ fun OptionsAndFiltersTab(
             }
         }
     }
+
+    if (showOffloadedDialog) {
+        OffloadedNodesDialog(
+            contacts = offloadedContacts,
+            bleConnected = snapshot.device.bleConnected,
+            onRestore = { contact ->
+                scope.launch {
+                    val ok = service?.bleManager?.restoreOffloadedContact(contact) ?: false
+                    offloadStatusMsg = if (ok) {
+                        "Restored ${contact.name} back to radio."
+                    } else {
+                        "Could not restore ${contact.name} to radio."
+                    }
+                    service?.wearBridge?.scheduleSnapshotSync(repo.snapshot.value, immediate = true)
+                }
+            },
+            onDelete = { contact ->
+                repo.removeOffloadedContact(contact.publicKeyHex)
+                service?.wearBridge?.scheduleSnapshotSync(repo.snapshot.value, immediate = true)
+            },
+            onClearAll = {
+                repo.clearOffloadedContacts()
+                service?.wearBridge?.scheduleSnapshotSync(repo.snapshot.value, immediate = true)
+            },
+            onDismiss = { showOffloadedDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun OffloadedNodesDialog(
+    contacts: List<MeshContact>,
+    bleConnected: Boolean,
+    onRestore: (MeshContact) -> Unit,
+    onDelete: (MeshContact) -> Unit,
+    onClearAll: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Offloaded Nodes (${contacts.size})") },
+        text = {
+            if (contacts.isEmpty()) {
+                Text(
+                    "No offloaded nodes stored on this phone yet.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MeshColors.TextSecondary
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().height(320.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(contacts, key = { it.publicKeyHex }) { c ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MeshColors.SurfaceElevated)
+                                .padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(c.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    "${c.nodeType.name} · ${c.prefixHex.uppercase()}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MeshColors.TextSecondary
+                                )
+                            }
+                            TextButton(
+                                onClick = { onRestore(c) },
+                                enabled = bleConnected
+                            ) {
+                                Text("Restore")
+                            }
+                            IconButton(onClick = { onDelete(c) }) {
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = MeshColors.Rose)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        },
+        dismissButton = {
+            if (contacts.isNotEmpty()) {
+                TextButton(
+                    onClick = onClearAll,
+                    colors = ButtonDefaults.textButtonColors(contentColor = MeshColors.Rose)
+                ) {
+                    Text("Clear All")
+                }
+            }
+        }
+    )
 }
 
 @Composable
